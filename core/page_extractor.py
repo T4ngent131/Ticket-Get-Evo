@@ -17,7 +17,7 @@ _TIME_SHORT_RE = re.compile(r"(\d{1,2})[月./-](\d{1,2})日?\s*(\d{1,2}):(\d{2})
 _TIME_REL_RE = re.compile(r"(今天|今日|明天|明日|后天)\s*(\d{1,2}):(\d{2})")
 _COUNTDOWN_RE = re.compile(r"(?:距开抢|距开售|倒计时|还有)\s*(?:(\d{1,2})\s*天\s*)?(\d{1,2})[:：时](\d{1,2})[:：分](\d{1,2})")
 _SESSION_RE = re.compile(r"(?:20\d{2}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[月./-]\d{1,2}日?|周[一二三四五六日天]).{0,10}\d{1,2}:\d{2}")
-_PRICE_RANGE_RE = re.compile(r"\d{2,5}\s*[-~—]\s*\d{2,5}")
+_PRICE_RANGE_RE = re.compile(r"(?:\d{2,5}\s*[-~—]\s*\d{2,5}|(?:¥|￥)\s*\d{2,5}\s+\d{2,5})")
 _PRICE_YUAN_RE = re.compile(r"(?:¥|￥)\s*(\d{2,5})|(\d{2,5})\s*元")
 _PRICE_TIER_RE = re.compile(r"^(?:看台|内场|VIP|SVIP|亲子|双人|早鸟|普通|学生|站席|坐席)?\s*[¥￥]?\s*(\d{3,4})\s*元?$", re.IGNORECASE)
 _CN_NAME_RE = re.compile(r"^[\u4e00-\u9fa5·]{2,4}$")
@@ -167,12 +167,13 @@ def _parse_sale_time(texts: list[str], now: datetime) -> str:
     return ""
 
 
-def _dedup_keep_order(items: list[str]) -> list[str]:
+def _dedup_keep_order(items: list[str], *, ignore_spaces: bool = False) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for item in items:
-        if item and item not in seen:
-            seen.add(item)
+        key = re.sub(r"\s+", "", item) if ignore_spaces else item
+        if item and key not in seen:
+            seen.add(key)
             out.append(item)
     return out
 
@@ -321,8 +322,8 @@ def parse_page_boxes(
         show_name=show_name,
         keyword=keyword,
         sale_time=sale_time,
-        sessions=_dedup_keep_order(sessions)[:8],
-        prices=_dedup_keep_order(prices)[:10],
+        sessions=_dedup_keep_order(sessions, ignore_spaces=True)[:8],
+        prices=_dedup_keep_order(prices, ignore_spaces=True)[:10],
         viewers=_dedup_keep_order(viewers)[:8],
         raw_count=len(valid_boxes),
     )

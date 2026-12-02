@@ -98,6 +98,14 @@ class PageExtractorTest(unittest.TestCase):
         sku_page = parse_page_texts(["488元", "688元缺货登记", "888元缺货登记", "1088元"], package_name="cn.damai")
         self.assertEqual(sku_page.prices, ["488元", "688元", "888元", "1088元"])
 
+        # 详情页 XML 拆开的区间（¥ 488 1288）及同场次空格差异去重
+        detail_dup = parse_page_texts(
+            ["2026.12.19周六19:00", "2026.12.19 周六 19:00", "¥488 1288", "488", "1288"],
+            package_name="cn.damai",
+        )
+        self.assertEqual(detail_dup.sessions, ["2026.12.19周六19:00"])
+        self.assertEqual(detail_dup.prices, [])
+
         with tempfile.TemporaryDirectory() as tmp:
             shows_dir = Path(tmp) / "shows"
             shows_dir.mkdir()
