@@ -37,7 +37,9 @@ from gui.widgets import (
     Pill,
     ScrollFrame,
     SegmentControl,
+    SlimScrollbar,
     Timeline,
+    ToggleSwitch,
     round_rect,
 )
 from tui.state import AppState
@@ -177,16 +179,21 @@ class LogView(tk.Frame):
         self._copy_btn = Pill(toolbar, "复制", self._copy_all,
                               width=52, height=24, font_size=T.SIZE_TINY, ghost=True, master_bg=T.CARD)
         self._follow = tk.BooleanVar(value=True)
-        follow = tk.Checkbutton(toolbar, text="自动滚动", variable=self._follow,
-                                bg=T.CARD, activebackground=T.CARD, fg=T.TEXT_MUTED,
-                                selectcolor=T.CARD, font=(T.FONT_FAMILY, T.SIZE_TINY),
-                                bd=0, highlightthickness=0)
-        follow.pack(side="right")
+        self._follow_toggle = ToggleSwitch(
+            toolbar,
+            text="自动滚动",
+            variable=self._follow,
+            master_bg=T.CARD,
+            font_size=T.SIZE_TINY,
+            track_w=30,
+            track_h=16,
+        )
+        self._follow_toggle.pack(side="right")
         self._history_btn.pack(side="right", padx=(0, 6))
         self._clear_btn.pack(side="right", padx=(0, 2))
         self._copy_btn.pack(side="right", padx=(0, 2))
 
-        wrap = tk.Frame(self, bg=T.BORDER, bd=0)
+        wrap = tk.Frame(self, bg=T.CARD, bd=0, highlightthickness=1, highlightbackground=T.BORDER)
         wrap.pack(fill="both", expand=True)
         self.text = tk.Text(
             wrap, bg=T.CARD, fg=T.TEXT, bd=0, highlightthickness=0,
@@ -195,9 +202,7 @@ class LogView(tk.Frame):
             state="disabled",
         )
         self.text.pack(side="left", fill="both", expand=True)
-        scrollbar = tk.Scrollbar(wrap, command=self.text.yview, width=10, bd=0,
-                                 troughcolor=T.CARD, bg=T.BORDER, activebackground=T.BORDER_STRONG,
-                                 relief="flat")
+        scrollbar = SlimScrollbar(wrap, command=self.text.yview, trough_bg=T.CARD)
         scrollbar.pack(side="right", fill="y")
         self.text.configure(yscrollcommand=scrollbar.set, cursor="arrow")
 
@@ -390,7 +395,7 @@ class HistoryDialog(tk.Toplevel):
         for key, (label, width) in headings.items():
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, anchor="w")
-        scroll = tk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        scroll = SlimScrollbar(wrap, command=self.tree.yview, trough_bg=T.CARD)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
@@ -460,7 +465,7 @@ class MainWindow(tk.Tk):
         store: ShowStore | None = None,
     ):
         super().__init__()
-        self.title("个人抢票框架 · 第二档")
+        self.title("Ticket-Get")
         self.geometry("1200x780")
         self.minsize(T.WINDOW_MIN_W, T.WINDOW_MIN_H)
         self.configure(bg=T.BG)
@@ -541,14 +546,23 @@ class MainWindow(tk.Tk):
 
         left = tk.Frame(header, bg=T.BG)
         left.pack(side="left", anchor="w")
-        title_row = tk.Frame(left, bg=T.BG)
-        title_row.pack(anchor="w")
-        tk.Label(title_row, text="个人抢票框架", bg=T.BG, fg=T.TEXT,
-                 font=(T.FONT_FAMILY, 18, "bold")).pack(side="left")
-        tk.Label(title_row, text="  第二档 · 真机半自动", bg=T.BG, fg=T.TEXT_FAINT,
-                 font=(T.FONT_FAMILY, T.SIZE_H2)).pack(side="left", pady=(4, 0))
-        tk.Label(left, text="大麦 App 真机 UI 自动化 · 付款永远由你自己完成", bg=T.BG,
-                 fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(anchor="w", pady=(2, 0))
+        self._logo_img = None
+        self.logo_label = None
+        try:
+            logo_path = resolve_resource("assets", "logo_36.png")
+            if logo_path.is_file():
+                self._logo_img = tk.PhotoImage(file=str(logo_path))
+                self.logo_label = tk.Label(left, image=self._logo_img, bg=T.BG, bd=0)
+                self.logo_label.pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
+        tk.Label(
+            left,
+            text="Ticket-Get",
+            bg=T.BG,
+            fg=T.TEXT,
+            font=(T.FONT_FAMILY, 18, "bold"),
+        ).pack(side="left")
 
         right = tk.Frame(header, bg=T.BG)
         right.pack(side="right", anchor="e")
@@ -632,29 +646,27 @@ class MainWindow(tk.Tk):
         extras = tk.Frame(body, bg=T.CARD)
         extras.pack(fill="x", pady=(8, 0))
         self.auto_leak_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
+        self.toggle_auto_leak = ToggleSwitch(
             extras,
             text="售罄自动转捡漏",
             variable=self.auto_leak_var,
-            bg=T.CARD,
-            activebackground=T.CARD,
-            fg=T.TEXT_MUTED,
-            selectcolor=T.CARD,
-            font=(T.FONT_FAMILY, T.SIZE_TINY),
-            bd=0,
-            highlightthickness=0,
-        ).pack(side="left")
-
-        btn_logs = tk.Label(
-            extras,
-            text="日志目录",
-            bg=T.CARD,
-            fg=T.TEXT_FAINT,
-            font=(T.FONT_FAMILY, T.SIZE_TINY, "underline"),
-            cursor="hand2",
+            master_bg=T.CARD,
+            font_size=T.SIZE_TINY,
+            track_w=32,
+            track_h=17,
         )
-        btn_logs.pack(side="right")
-        btn_logs.bind("<Button-1>", lambda _e: open_path(writable_root() / "logs"))
+        self.toggle_auto_leak.pack(side="left")
+
+        self.btn_logs = Pill(
+            extras,
+            "日志目录",
+            lambda: open_path(writable_root() / "logs"),
+            ghost=True,
+            height=22,
+            font_size=T.SIZE_TINY,
+            master_bg=T.CARD,
+        )
+        self.btn_logs.pack(side="right")
 
         # 指标卡片
         metrics = Card(side, title="实时指标")
@@ -725,16 +737,16 @@ class MainWindow(tk.Tk):
                                      font=(T.FONT_FAMILY, T.SIZE_SMALL), anchor="w")
         self.footer_label.pack(side="left")
 
-        self.update_btn = tk.Label(
+        self.update_btn = Pill(
             footer,
-            text=f"v{APP_VERSION} · 检查更新",
-            bg=T.BG,
-            fg=T.TEXT_FAINT,
-            font=(T.FONT_FAMILY, T.SIZE_TINY, "underline"),
-            cursor="hand2",
+            f"v{APP_VERSION} · 检查更新",
+            self.open_update_dialog,
+            ghost=True,
+            height=22,
+            font_size=T.SIZE_TINY,
+            master_bg=T.BG,
         )
         self.update_btn.pack(side="right")
-        self.update_btn.bind("<Button-1>", lambda _e: self.open_update_dialog())
 
         tk.Label(footer, text="Ctrl+N 新建 · Enter 确认接管 · Esc 停止  |", bg=T.BG, fg=T.TEXT_FAINT,
                  font=(T.FONT_FAMILY, T.SIZE_TINY)).pack(side="right", padx=(0, 8))
@@ -1160,16 +1172,15 @@ class MainWindow(tk.Tk):
             if res.status == "update_available" and res.release is not None:
                 self._pending_update = res
                 try:
-                    self.after(
-                        0,
-                        lambda v=res.release.version: self.update_btn.configure(
-                            text=f"发现新版本 v{v}", fg=T.OK
-                        ),
-                    )
+                    self.after(0, lambda v=res.release.version: self._mark_update_available(v))
                 except Exception:
                     pass
 
         threading.Thread(target=_worker, name="auto-update-check", daemon=True).start()
+
+    def _mark_update_available(self, version: str) -> None:
+        self.update_btn.set_text(f"发现新版本 v{version}")
+        self.update_btn.set_fg(T.OK)
 
     def _replay_record(self, record) -> None:
         """把某次历史日志加载进日志面板。"""

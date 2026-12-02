@@ -1,4 +1,4 @@
-; 个人抢票框架 Inno Setup 安装脚本
+; Ticket-Get Inno Setup 安装脚本
 ; 由 tools/build_exe.py --installer 自动调用
 
 #ifndef MyAppVersion
@@ -13,11 +13,11 @@
 
 [Setup]
 AppId={{8E9B3C2A-6F41-4A7D-9E55-2C3B7E8F1A02}
-AppName=个人抢票框架
+AppName=Ticket-Get
 AppVersion={#MyAppVersion}
 AppPublisher=TicketBot
 DefaultDirName={localappdata}\Programs\TicketBot
-DefaultGroupName=个人抢票框架
+DefaultGroupName=Ticket-Get
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 AllowNoIcons=yes
@@ -49,10 +49,10 @@ Source: "{#SourceDistDir}\adb\*"; DestDir: "{app}\adb"; Flags: ignoreversion rec
 Source: "..\selectors\*"; DestDir: "{app}\selectors"; Flags: ignoreversion recursesubdirs createallsubdirs onlyifdoesntexist
 
 [Icons]
-Name: "{group}\个人抢票框架"; Filename: "{app}\TicketBot.exe"
-Name: "{group}\个人抢票框架（演示模式）"; Filename: "{app}\TicketBot.exe"; Parameters: "--mock"
-Name: "{group}\卸载 个人抢票框架"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\个人抢票框架"; Filename: "{app}\TicketBot.exe"; Tasks: desktopicon
+Name: "{group}\Ticket-Get"; Filename: "{app}\TicketBot.exe"
+Name: "{group}\Ticket-Get（演示模式）"; Filename: "{app}\TicketBot.exe"; Parameters: "--mock"
+Name: "{group}\卸载 Ticket-Get"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\Ticket-Get"; Filename: "{app}\TicketBot.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\TicketBot.exe"; Description: "立即启动 个人抢票框架"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\TicketBot.exe"; Description: "立即启动 Ticket-Get"; Flags: nowait postinstall skipifsilent

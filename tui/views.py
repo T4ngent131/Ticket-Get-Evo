@@ -95,8 +95,8 @@ def panel_sep(width: int, title: str = "") -> str:
 
 # --------------------------------------------------------------------------- 顶栏
 def render_header(width: int, snap: RunSnapshot, cfg: ShowConfig | None, mock: bool, config_name: str) -> list[str]:
-    brand = " 个人抢票框架 "
-    version = "第二档 · 真机半自动 "
+    brand = " Ticket-Get "
+    version = " 真机半自动 "
     title_left = paint(brand, "black", bold=True)
     title_left = f"{BG['cyan']}{title_left}{RESET}{paint(version, 'gray')}"
 
@@ -326,7 +326,7 @@ def render_help_overlay(width: int, height: int, base: list[str]) -> list[str]:
     left = max(1, (width - box_width) // 2)
 
     overlay = [panel_top(box_width, "帮助 · 快捷键")]
-    overlay.append(panel_line(box_width, paint(" 个人抢票框架 TUI · 第二档", "cyan", bold=True)))
+    overlay.append(panel_line(box_width, paint(" Ticket-Get TUI", "cyan", bold=True)))
     overlay.append(panel_sep(box_width))
     for key, desc in HELP_LINES:
         line = f" {paint(f' {key} '.ljust(10), 'yellow', bold=True)} {paint(desc, 'white')}"

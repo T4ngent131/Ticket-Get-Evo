@@ -24,7 +24,15 @@ from core.show_store import (
     split_items,
 )
 from gui import theme as T
-from gui.widgets import ChipGroup, ModernSelect, Pill, SegmentControl
+from gui.widgets import (
+    ChipGroup,
+    ModernEntry,
+    ModernSelect,
+    Pill,
+    SegmentControl,
+    SlimScrollbar,
+    ToggleSwitch,
+)
 
 DEFAULT_PRICE_CHIPS = ["380", "580", "680", "880", "1080", "1280"]
 QUICK_TIMES = ["10:00", "11:00", "12:00", "13:18", "15:00", "18:00", "20:00"]
@@ -118,7 +126,7 @@ class ShowEditorDialog(tk.Toplevel):
         outer.pack(fill="both", expand=True, padx=T.PAD)
 
         canvas = tk.Canvas(outer, bg=T.CARD, highlightthickness=0, bd=0)
-        scrollbar = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        scrollbar = SlimScrollbar(outer, command=canvas.yview, trough_bg=T.CARD)
         body = tk.Frame(canvas, bg=T.CARD)
         body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         win_id = canvas.create_window((0, 0), window=body, anchor="nw")
@@ -126,6 +134,13 @@ class ShowEditorDialog(tk.Toplevel):
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True, padx=12, pady=10)
         scrollbar.pack(side="right", fill="y")
+
+        def _on_wheel(event) -> None:
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+
+        outer.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_wheel))
+        outer.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+        self.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>") if e.widget is self else None)
 
         # 平台选择（ModernSelect）
         registry = load_platform_registry()
@@ -240,24 +255,27 @@ class ShowEditorDialog(tk.Toplevel):
         self._seat_seg.pack(side="left", padx=(6, 0))
 
         self._vars["fallback"] = tk.BooleanVar(value=bool(defaults["fallback"]))
-        tk.Checkbutton(
-            body, text="售罄时自动顺延尝试下一场次/票档",
+        ToggleSwitch(
+            body,
+            text="售罄时自动顺延尝试下一场次/票档",
             variable=self._vars["fallback"],
-            bg=T.CARD, activebackground=T.CARD, fg=T.TEXT_MUTED, selectcolor=T.CARD,
-            font=(T.FONT_FAMILY, T.SIZE_SMALL), bd=0, highlightthickness=0,
-        ).pack(anchor="w", pady=(0, 8))
+            master_bg=T.CARD,
+            font_size=T.SIZE_SMALL,
+        ).pack(anchor="w", pady=(2, 8))
 
         # 可折叠高级策略区
-        self._adv_toggle = tk.Label(
+        self._adv_toggle = Pill(
             body,
-            text="▸ 高级策略设置（默认参数已可用）",
-            bg=T.CARD,
+            "▸ 高级策略设置（默认参数已可用）",
+            self._toggle_advanced,
+            ghost=True,
+            height=26,
+            font_size=T.SIZE_SMALL,
+            bold=True,
             fg=T.ACCENT,
-            font=(T.FONT_FAMILY, T.SIZE_SMALL, "bold"),
-            cursor="hand2",
+            master_bg=T.CARD,
         )
-        self._adv_toggle.pack(anchor="w", pady=(2, 6))
-        self._adv_toggle.bind("<Button-1>", lambda _e: self._toggle_advanced())
+        self._adv_toggle.pack(anchor="w", pady=(0, 6))
 
         self._adv_frame = tk.Frame(body, bg=T.CARD_MUTED, padx=10, pady=8)
         self._add_entry(self._adv_frame, "preheat_seconds", "预热秒数（10-600）", str(defaults["preheat_seconds"]), bg=T.CARD_MUTED)
@@ -269,14 +287,24 @@ class ShowEditorDialog(tk.Toplevel):
         self._vars["leak_refresh"] = tk.StringVar(value=str(defaults["leak_refresh"]))
         self._vars["beep"] = tk.BooleanVar(value=bool(defaults["beep"]))
         self._vars["launch_scrcpy"] = tk.BooleanVar(value=bool(defaults["launch_scrcpy"]))
-        tk.Checkbutton(
-            self._adv_frame, text="接管/成功时响铃提醒", variable=self._vars["beep"],
-            bg=T.CARD_MUTED, fg=T.TEXT_MUTED, selectcolor=T.CARD_MUTED, font=(T.FONT_FAMILY, T.SIZE_TINY),
-        ).pack(anchor="w")
-        tk.Checkbutton(
-            self._adv_frame, text="启动时尝试拉起 scrcpy 投屏", variable=self._vars["launch_scrcpy"],
-            bg=T.CARD_MUTED, fg=T.TEXT_MUTED, selectcolor=T.CARD_MUTED, font=(T.FONT_FAMILY, T.SIZE_TINY),
-        ).pack(anchor="w")
+        ToggleSwitch(
+            self._adv_frame,
+            text="接管/成功时响铃提醒",
+            variable=self._vars["beep"],
+            master_bg=T.CARD_MUTED,
+            font_size=T.SIZE_TINY,
+            track_w=30,
+            track_h=16,
+        ).pack(anchor="w", pady=2)
+        ToggleSwitch(
+            self._adv_frame,
+            text="启动时尝试拉起 scrcpy 投屏",
+            variable=self._vars["launch_scrcpy"],
+            master_bg=T.CARD_MUTED,
+            font_size=T.SIZE_TINY,
+            track_w=30,
+            track_h=16,
+        ).pack(anchor="w", pady=2)
         self._add_entry(self._adv_frame, "serial", "指定设备序列号（留空用默认设备）", str(defaults["serial"]), bg=T.CARD_MUTED)
 
         # 底部错误提示 + 按钮
@@ -409,18 +437,8 @@ class ShowEditorDialog(tk.Toplevel):
     def _add_label(self, parent, text: str, *, bg: str = T.CARD) -> None:
         tk.Label(parent, text=text, bg=bg, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(anchor="w")
 
-    def _make_entry(self, parent, var: tk.Variable) -> tk.Entry:
-        return tk.Entry(
-            parent,
-            textvariable=var,
-            bg=T.CARD,
-            fg=T.TEXT,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=T.BORDER,
-            highlightcolor=T.ACCENT,
-            font=(T.FONT_FAMILY, T.SIZE_BODY),
-        )
+    def _make_entry(self, parent, var: tk.Variable) -> ModernEntry:
+        return ModernEntry(parent, var, font_size=T.SIZE_BODY)
 
     def _add_entry(self, parent, key: str, label: str, value: str, *, bg: str = T.CARD) -> None:
         self._add_label(parent, label, bg=bg)
@@ -431,10 +449,10 @@ class ShowEditorDialog(tk.Toplevel):
     def _toggle_advanced(self) -> None:
         self._advanced_open = not self._advanced_open
         if self._advanced_open:
-            self._adv_toggle.configure(text="▾ 高级策略设置（点击收起）")
+            self._adv_toggle.set_text("▾ 高级策略设置（点击收起）")
             self._adv_frame.pack(fill="x", pady=(0, 8))
         else:
-            self._adv_toggle.configure(text="▸ 高级策略设置（默认参数已可用）")
+            self._adv_toggle.set_text("▸ 高级策略设置（默认参数已可用）")
             self._adv_frame.pack_forget()
 
     def build_payload(self) -> dict:

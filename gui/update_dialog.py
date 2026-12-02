@@ -23,7 +23,7 @@ from core.updater import (
 from core.paths import resolve_resource
 from core.version import APP_VERSION
 from gui import theme as T
-from gui.widgets import MeterBar, Pill
+from gui.widgets import MeterBar, ModernEntry, Pill, SlimScrollbar, ToggleSwitch
 
 
 class UpdateDialog(tk.Toplevel):
@@ -99,7 +99,10 @@ class UpdateDialog(tk.Toplevel):
             height=8,
             state="disabled",
         )
-        self._notes.pack(fill="both", expand=True)
+        self._notes.pack(side="left", fill="both", expand=True)
+        notes_scroll = SlimScrollbar(notes_wrap, command=self._notes.yview, trough_bg=T.CARD)
+        notes_scroll.pack(side="right", fill="y")
+        self._notes.configure(yscrollcommand=notes_scroll.set)
         self._set_notes("暂无新版本信息。")
 
         # 进度条
@@ -136,25 +139,23 @@ class UpdateDialog(tk.Toplevel):
         tk.Label(cfg_box, text="GitHub 仓库（格式：owner/repo）", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_TINY)).pack(
             anchor="w"
         )
-        tk.Entry(
-            cfg_box, textvariable=self.repo_var, bg=T.CARD, fg=T.TEXT, relief="flat",
-            highlightthickness=1, highlightbackground=T.BORDER, font=(T.FONT_FAMILY, T.SIZE_SMALL),
-        ).pack(fill="x", pady=(2, 6))
+        ModernEntry(cfg_box, self.repo_var, font_size=T.SIZE_SMALL).pack(fill="x", pady=(2, 6))
 
         tk.Label(cfg_box, text="国内加速镜像前缀（可选，如 https://gh-proxy.com/）", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_TINY)).pack(
             anchor="w"
         )
-        tk.Entry(
-            cfg_box, textvariable=self.mirror_var, bg=T.CARD, fg=T.TEXT, relief="flat",
-            highlightthickness=1, highlightbackground=T.BORDER, font=(T.FONT_FAMILY, T.SIZE_SMALL),
-        ).pack(fill="x", pady=(2, 6))
+        ModernEntry(cfg_box, self.mirror_var, font_size=T.SIZE_SMALL).pack(fill="x", pady=(2, 6))
 
         opt_row = tk.Frame(cfg_box, bg=T.CARD)
         opt_row.pack(fill="x")
-        tk.Checkbutton(
-            opt_row, text="启动时自动检查更新", variable=self.auto_var,
-            bg=T.CARD, activebackground=T.CARD, fg=T.TEXT_MUTED, selectcolor=T.CARD,
-            font=(T.FONT_FAMILY, T.SIZE_TINY), bd=0, highlightthickness=0,
+        ToggleSwitch(
+            opt_row,
+            text="启动时自动检查更新",
+            variable=self.auto_var,
+            master_bg=T.CARD,
+            font_size=T.SIZE_TINY,
+            track_w=30,
+            track_h=16,
         ).pack(side="left")
         Pill(opt_row, "保存设置", self.save_settings, width=78, height=24, font_size=T.SIZE_TINY, master_bg=T.CARD).pack(
             side="right"

@@ -1,12 +1,10 @@
-"""生成项目 Logo：矢量 SVG + 多尺寸 PNG + Windows 图标 ICO。
+"""生成 Ticket-Get Logo：矢量 SVG + 多尺寸 PNG + Windows 图标 ICO。
 
-设计说明
---------
-图形 = 「一张票根」+「速度线」+「对勾」：
-  · 票根轮廓（圆角矩形 + 两侧半圆缺口）代表"票"
-  · 右上到左下的三条斜线是速度线，代表"抢"
-  · 中央对勾代表"到手"
-配色沿用 GUI 的单强调色：近黑主色 + 一个琥珀色高亮，深底反白版本用于图标。
+设计说明（方案 B · 瑞士几何 T 标）
+----------------------------------
+- 深色微渐变圆角矩形底（#181816 → #0A0A0A），带极细内高光描边
+- 白色圆角票券外框，左右两侧半圆缺口
+- 中央建筑感几何字母「T」+ 右下角翡翠绿（#22C55E）状态圆点
 
 用法：
     python tools/make_logo.py            # 输出到 assets/
@@ -29,112 +27,101 @@ except ImportError:  # pragma: no cover
 
 OUT = ROOT / "assets"
 
-INK = (10, 10, 10)
-AMBER = (240, 176, 64)
-PAPER = (247, 247, 245)
-MUTED = (154, 154, 148)
+INK = (10, 10, 10, 255)
+WHITE = (255, 255, 255, 255)
+EMERALD = (34, 197, 94, 255)
 
 SIZE = 512
 
 
-def ticket_mask(draw: ImageDraw.ImageDraw, box, radius: int, notch_r: int, fill) -> None:
-    """画一张票根：圆角矩形 + 左右两侧的半圆缺口。"""
-    x1, y1, x2, y2 = box
-    draw.rounded_rectangle([x1, y1, x2, y2], radius=radius, fill=fill)
-    cy = (y1 + y2) // 2
-    draw.ellipse([x1 - notch_r, cy - notch_r, x1 + notch_r, cy + notch_r], fill=PAPER)
-    draw.ellipse([x2 - notch_r, cy - notch_r, x2 + notch_r, cy + notch_r], fill=PAPER)
+def _make_squircle_bg(sz: int) -> Image.Image:
+    grad = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    px = grad.load()
+    c1 = (24, 24, 22)
+    c2 = (10, 10, 10)
+    for y in range(sz):
+        t = y / max(1, sz - 1)
+        r = int(c1[0] + (c2[0] - c1[0]) * t)
+        g = int(c1[1] + (c2[1] - c1[1]) * t)
+        b = int(c1[2] + (c2[2] - c1[2]) * t)
+        for x in range(sz):
+            px[x, y] = (r, g, b, 255)
+    mask = Image.new("L", (sz, sz), 0)
+    md = ImageDraw.Draw(mask)
+    rad = int(sz * 0.23)
+    md.rounded_rectangle([0, 0, sz - 1, sz - 1], radius=rad, fill=255)
+    out = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    out.paste(grad, (0, 0), mask)
+
+    rim = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(rim)
+    rd.rounded_rectangle(
+        [2, 2, sz - 3, sz - 3],
+        radius=max(4, rad - 2),
+        outline=(255, 255, 255, 26),
+        width=max(2, sz // 128),
+    )
+    return Image.alpha_composite(out, rim)
 
 
 def draw_logo(size: int = SIZE, *, dark: bool = False, background: bool = True) -> Image.Image:
-    """绘制 Logo。
-
-    参数:
-        size: 输出边长。
-        dark: True 画深底反白版本（用于应用图标）。
-        background: 是否填充底色；False 时输出透明背景。
-    """
-    scale = size / 512
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
+    """绘制 Ticket-Get Logo（2x 超采样抗锯齿）。"""
+    S = max(512, size * 2)
 
     def s(value: float) -> int:
-        return int(round(value * scale))
+        return int(round(value * S / 512))
 
     if background:
-        draw.rounded_rectangle([0, 0, size - 1, size - 1], radius=s(112), fill=INK)
+        base = _make_squircle_bg(S)
+        fg = WHITE
+    else:
+        base = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        fg = INK
 
-    ticket_color = PAPER
+    mark = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    fd = ImageDraw.Draw(mark)
 
-    # ---- 速度线：放在票根上方，完整露出（三条，由实到虚）
-    for index, (x1, y1, x2, y2, color, width) in enumerate(
-        (
-            (352, 96, 306, 142, AMBER, 13),
-            (394, 96, 348, 142, AMBER, 13),
-            (436, 96, 390, 142, MUTED, 13),
-        )
-    ):
-        draw.line([(s(x1), s(y1)), (s(x2), s(y2))], fill=color, width=s(width))
+    x1, y1, x2, y2 = s(92), s(112), s(420), s(400)
+    fd.rounded_rectangle([x1, y1, x2, y2], radius=s(44), outline=fg, width=s(26))
 
-    # ---- 票根主体
-    box = (s(84), s(168), s(428), s(368))
-    radius = s(36)
-    draw.rounded_rectangle(box, radius=radius, fill=ticket_color)
+    cy = (y1 + y2) // 2
+    nr = s(30)
+    fd.ellipse([x1 - nr + s(8), cy - nr, x1 + nr + s(8), cy + nr], fill=(0, 0, 0, 0))
+    fd.ellipse([x2 - nr - s(8), cy - nr, x2 + nr - s(8), cy + nr], fill=(0, 0, 0, 0))
 
-    # 左右撕口（用底色抠出半圆）
-    notch_r = s(30)
-    cy = (box[1] + box[3]) // 2
-    if background:
-        draw.ellipse([box[0] - notch_r, cy - notch_r, box[0] + notch_r, cy + notch_r], fill=INK)
-        draw.ellipse([box[2] - notch_r, cy - notch_r, box[2] + notch_r, cy + notch_r], fill=INK)
+    # 几何 T
+    fd.rounded_rectangle([s(164), s(182), s(348), s(222)], radius=s(12), fill=fg)
+    fd.rounded_rectangle([s(236), s(182), s(276), s(338)], radius=s(12), fill=fg)
 
-    # ---- 撕线（竖向虚线，把票根分成两栏）
-    tear_x = s(196)
-    tear_y = s(192)
-    tear_end = s(344)
-    while tear_y < tear_end:
-        draw.line([(tear_x, tear_y), (tear_x, tear_y + s(9))], fill=MUTED, width=s(5))
-        tear_y += s(20)
+    # 翡翠绿状态圆点
+    r = s(22)
+    fd.ellipse([s(334) - r, s(316) - r, s(334) + r, s(316) + r], fill=EMERALD)
 
-    # ---- 对勾（右侧栏）
-    draw.line(
-        [(s(250), s(268)), (s(294), s(312)), (s(372), s(218))],
-        fill=AMBER, width=s(30), joint="curve",
-    )
-
-    # ---- 左栏：三条"场次"横线，暗示票面信息
-    for index, width_units in enumerate((70, 52, 58)):
-        y = s(236 + index * 26)
-        draw.line([(s(120), y), (s(120 + width_units), y)], fill=MUTED, width=s(8))
-
-    return image
-
+    out = Image.alpha_composite(base, mark)
+    return out.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def build_svg() -> str:
     """输出矢量版本（可无损放大，用于文档/网页）。"""
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="个人抢票框架">
-  <title>个人抢票框架 · 第二档</title>
-  <rect width="512" height="512" rx="112" fill="#0A0A0A"/>
-  <g stroke-linecap="round">
-    <path d="M330 120 L300 150" stroke="#F0B040" stroke-width="10" opacity="0.9"/>
-    <path d="M358 146 L328 176" stroke="#F0B040" stroke-width="10" opacity="0.75"/>
-    <path d="M386 172 L356 202" stroke="#9A9A94" stroke-width="10" opacity="0.6"/>
-  </g>
-  <rect x="96" y="146" width="320" height="220" rx="34" fill="#F7F7F5"/>
-  <circle cx="96" cy="256" r="26" fill="#0A0A0A"/>
-  <circle cx="416" cy="256" r="26" fill="#0A0A0A"/>
-  <g stroke="#9A9A94" stroke-width="4" stroke-linecap="round">
-    <path d="M150 256 H162"/><path d="M174 256 H186"/>
-    <path d="M198 256 H210"/><path d="M222 256 H234"/>
-  </g>
-  <path d="M252 256 L292 296 L362 206" fill="none" stroke="#F0B040" stroke-width="26"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <g fill="#9A9A94">
-    <circle cx="196" cy="408" r="5"/>
-    <circle cx="220" cy="408" r="5"/>
-    <circle cx="244" cy="408" r="5"/>
-  </g>
+    return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Ticket-Get">
+  <title>Ticket-Get</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#181816"/>
+      <stop offset="100%" stop-color="#0A0A0A"/>
+    </linearGradient>
+    <mask id="ticket-notches">
+      <rect width="512" height="512" fill="white"/>
+      <circle cx="100" cy="256" r="30" fill="black"/>
+      <circle cx="412" cy="256" r="30" fill="black"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" rx="118" fill="url(#bg)"/>
+  <rect x="2" y="2" width="508" height="508" rx="116" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>
+  <rect x="92" y="112" width="328" height="288" rx="44" fill="none" stroke="#FFFFFF" stroke-width="26" mask="url(#ticket-notches)"/>
+  <rect x="164" y="182" width="184" height="40" rx="12" fill="#FFFFFF"/>
+  <rect x="236" y="182" width="40" height="156" rx="12" fill="#FFFFFF"/>
+  <circle cx="334" cy="316" r="22" fill="#22C55E"/>
 </svg>
 """
 
@@ -145,21 +132,20 @@ def main() -> int:
     svg_path = OUT / "logo.svg"
     svg_path.write_text(build_svg(), encoding="utf-8")
 
-    # 主图 + 透明版本
-    logo = draw_logo(512)
-    logo.save(OUT / "logo.png")
+    draw_logo(512).save(OUT / "logo.png")
+    draw_logo(36).save(OUT / "logo_36.png")
     draw_logo(512, background=False).save(OUT / "logo_transparent.png")
 
-    # 应用图标（多尺寸 ICO）
-    icon_images = [draw_logo(size, dark=True).convert("RGBA")
-                   for size in (16, 24, 32, 48, 64, 128, 256)]
+    icon_images = [
+        draw_logo(size, dark=True).convert("RGBA")
+        for size in (16, 24, 32, 48, 64, 128, 256)
+    ]
     ico_path = OUT / "app.ico"
-    icon_images[-1].save(ico_path, format="ICO",
-                         sizes=[(im.width, im.height) for im in icon_images])
+    icon_images[-1].save(ico_path, format="ICO", append_images=icon_images[:-1])
 
     print(f"SVG : {svg_path}")
-    print(f"PNG : {OUT / 'logo.png'}")
-    print(f"ICO : {ico_path}  ({len(icon_images)} 个尺寸)")
+    print(f"PNG : {OUT / 'logo.png'} (+ logo_36.png)")
+    print(f"ICO : {ico_path} ({len(icon_images)} 个尺寸)")
     return 0
 
 

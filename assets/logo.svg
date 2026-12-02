@@ -1,23 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="个人抢票框架">
-  <title>个人抢票框架 · 第二档</title>
-  <rect width="512" height="512" rx="112" fill="#0A0A0A"/>
-  <g stroke-linecap="round">
-    <path d="M330 120 L300 150" stroke="#F0B040" stroke-width="10" opacity="0.9"/>
-    <path d="M358 146 L328 176" stroke="#F0B040" stroke-width="10" opacity="0.75"/>
-    <path d="M386 172 L356 202" stroke="#9A9A94" stroke-width="10" opacity="0.6"/>
-  </g>
-  <rect x="96" y="146" width="320" height="220" rx="34" fill="#F7F7F5"/>
-  <circle cx="96" cy="256" r="26" fill="#0A0A0A"/>
-  <circle cx="416" cy="256" r="26" fill="#0A0A0A"/>
-  <g stroke="#9A9A94" stroke-width="4" stroke-linecap="round">
-    <path d="M150 256 H162"/><path d="M174 256 H186"/>
-    <path d="M198 256 H210"/><path d="M222 256 H234"/>
-  </g>
-  <path d="M252 256 L292 296 L362 206" fill="none" stroke="#F0B040" stroke-width="26"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <g fill="#9A9A94">
-    <circle cx="196" cy="408" r="5"/>
-    <circle cx="220" cy="408" r="5"/>
-    <circle cx="244" cy="408" r="5"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Ticket-Get">
+  <title>Ticket-Get</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#181816"/>
+      <stop offset="100%" stop-color="#0A0A0A"/>
+    </linearGradient>
+    <mask id="ticket-notches">
+      <rect width="512" height="512" fill="white"/>
+      <circle cx="100" cy="256" r="30" fill="black"/>
+      <circle cx="412" cy="256" r="30" fill="black"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" rx="118" fill="url(#bg)"/>
+  <rect x="2" y="2" width="508" height="508" rx="116" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="4"/>
+  <rect x="92" y="112" width="328" height="288" rx="44" fill="none" stroke="#FFFFFF" stroke-width="26" mask="url(#ticket-notches)"/>
+  <rect x="164" y="182" width="184" height="40" rx="12" fill="#FFFFFF"/>
+  <rect x="236" y="182" width="40" height="156" rx="12" fill="#FFFFFF"/>
+  <circle cx="334" cy="316" r="22" fill="#22C55E"/>
 </svg>

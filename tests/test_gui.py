@@ -262,6 +262,60 @@ class WidgetTest(unittest.TestCase):
             finally:
                 dlg.destroy()
 
+    def test_toggle_switch_syncs_and_toggles(self) -> None:
+        from gui.widgets import ToggleSwitch
+        import tkinter as tk
+
+        var = tk.BooleanVar(value=False)
+        events: list[bool] = []
+        sw = ToggleSwitch(self.root, text="自动捡漏", variable=var, command=events.append)
+        sw.pack()
+        self.root.update()
+        self.assertFalse(sw.get())
+        sw.toggle()
+        self.assertTrue(sw.get())
+        self.assertTrue(var.get())
+        self.assertEqual(events, [True])
+
+        sw.set_enabled(False)
+        sw.toggle()
+        self.assertTrue(sw.get())
+        self.assertEqual(events, [True])
+
+    def test_slim_scrollbar_and_modern_entry(self) -> None:
+        from gui.widgets import ModernEntry, SlimScrollbar
+        import tkinter as tk
+
+        bar = SlimScrollbar(self.root)
+        bar.pack(side="right", fill="y")
+        self.root.update()
+        bar.set(0.0, 1.0)
+        self.assertEqual(len(bar.find_all()), 0)
+        bar.set(0.0, 0.4)
+        self.assertGreater(len(bar.find_all()), 0)
+
+        var = tk.StringVar(value="初始值")
+        entry = ModernEntry(self.root, textvariable=var)
+        entry.pack(fill="x")
+        self.root.update()
+        self.assertEqual(entry.get(), "初始值")
+        entry._on_focus_in()
+        self.assertEqual(entry.cget("highlightbackground"), T.ACCENT)
+
+    def test_pill_pressed_and_dynamic_text(self) -> None:
+        from gui.widgets import Pill
+
+        pill = Pill(self.root, "短", ghost=True)
+        pill.pack()
+        self.root.update()
+        w1 = int(pill["width"])
+        pill.set_text("发现新版本 v1.0.1")
+        pill.set_fg(T.OK)
+        self.root.update()
+        w2 = int(pill["width"])
+        self.assertGreater(w2, w1)
+        self.assertEqual(pill._fg_override, T.OK)
+
 
 @unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")
 class WindowTest(unittest.TestCase):
@@ -292,7 +346,9 @@ class WindowTest(unittest.TestCase):
 
     def test_window_builds(self) -> None:
         self.assertIsNotNone(self.window.cfg)
-        self.assertEqual(self.window.title(), "个人抢票框架 · 第二档")
+        self.assertEqual(self.window.title(), "Ticket-Get")
+        self.assertIsNotNone(self.window._logo_img)
+        self.assertIsNotNone(self.window.logo_label)
 
     def test_first_tick_renders(self) -> None:
         self.window._refresh()
@@ -353,6 +409,7 @@ class WindowTest(unittest.TestCase):
             "badge_status", "badge_device", "mode_switch",
             "config_menu", "btn_new_show", "btn_edit_show", "btn_del_show",
             "btn_run", "btn_precheck", "btn_leak", "btn_stop",
+            "toggle_auto_leak", "btn_logs", "update_btn",
             "m_chain", "m_risk", "state_label", "hero_value", "timeline", "log_view",
         )
         wx = self.window.winfo_rootx()

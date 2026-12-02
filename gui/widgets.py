@@ -6,21 +6,32 @@ tkinter 原生控件在 Windows 上外观很旧，这里全部用 Canvas 自绘�
 
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from typing import Callable
 
 from gui import theme as T
 
 
-def round_rect(canvas: tk.Canvas, x1: int, y1: int, x2: int, y2: int, radius: int, **kwargs):
-    """在 Canvas 上画圆角矩形（用多边形 + 平滑曲线模拟）。"""
-    points = [
-        x1 + radius, y1, x2 - radius, y1, x2, y1,
-        x2, y1 + radius, x2, y2 - radius, x2, y2,
-        x2 - radius, y2, x1 + radius, y2, x1, y2,
-        x1, y2 - radius, x1, y1 + radius, x1, y1,
+def round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, radius: float, **kwargs):
+    """在 Canvas 上画圆角矩形（四分之一圆弧多边形，边缘无 B 样条折角）。"""
+    r = max(0.0, min(float(radius), (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    if r <= 1.0:
+        return canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
+    steps = 8
+    points: list[float] = []
+    corners = [
+        (x2 - r, y1 + r, -math.pi / 2, 0.0),
+        (x2 - r, y2 - r, 0.0, math.pi / 2),
+        (x1 + r, y2 - r, math.pi / 2, math.pi),
+        (x1 + r, y1 + r, math.pi, 3 * math.pi / 2),
     ]
-    return canvas.create_polygon(points, smooth=True, splinesteps=12, **kwargs)
+    for cx, cy, start, end in corners:
+        for i in range(steps + 1):
+            ang = start + (end - start) * i / steps
+            points.append(cx + r * math.cos(ang))
+            points.append(cy + r * math.sin(ang))
+    return canvas.create_polygon(points, smooth=False, **kwargs)
 
 
 class Card(tk.Frame):
@@ -89,7 +100,7 @@ class Card(tk.Frame):
 
 
 class Pill(tk.Canvas):
-    """胶囊按钮：黑底白字（主）/ 透明底描边（次）/ 危险红（danger）/ 轻量透明（ghost）。"""
+    """胶囊按钮：黑底白字（主）/ 白底细描边（次）/ 危险红（danger）/ 轻量透明（ghost）。"""
 
     def __init__(
         self,
@@ -106,6 +117,7 @@ class Pill(tk.Canvas):
         bold: bool = False,
         master_bg: str | None = None,
         disabled_color: str | None = None,
+        fg: str | None = None,
     ):
         self._text = text
         self._command = command
@@ -113,8 +125,13 @@ class Pill(tk.Canvas):
         self._danger = danger
         self._ghost = ghost
         self._hover = False
+        self._pressed = False
         self._enabled = True
+        self._auto_width = width is None
+        self._fg_override = fg
+        self._font_size = font_size
         weight = "bold" if (bold or primary) else "normal"
+        self._weight = weight
         self._font = (T.FONT_FAMILY, font_size, weight)
         self._height = height
         if master_bg is None:
@@ -122,15 +139,26 @@ class Pill(tk.Canvas):
                 master_bg = str(master.cget("bg"))
             except Exception:
                 master_bg = T.BG
-        text_width = tk.font.Font(family=T.FONT_FAMILY, size=font_size, weight=weight).measure(text) if _has_font() else len(text) * 8
-        canvas_width = width or max(68, text_width + 24)
+        canvas_width = width or self._measure_width(text)
         super().__init__(master, width=canvas_width, height=height,
                          bg=master_bg, highlightthickness=0, bd=0, cursor="hand2")
         self.bind("<Configure>", lambda e: self._draw())
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
-        self.bind("<Button-1>", self._on_click)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
         self._draw()
+
+    def _measure_width(self, text: str) -> int:
+        pad = 18 if self._ghost else 26
+        min_w = 48 if self._ghost else 68
+        if _has_font():
+            try:
+                w = tk.font.Font(family=T.FONT_FAMILY, size=self._font_size, weight=self._weight).measure(text)
+                return max(min_w, w + pad)
+            except Exception:
+                pass
+        return max(min_w, len(text) * 8 + pad)
 
     def _on_enter(self, _event=None) -> None:
         self._hover = True
@@ -138,7 +166,23 @@ class Pill(tk.Canvas):
 
     def _on_leave(self, _event=None) -> None:
         self._hover = False
+        self._pressed = False
         self._draw()
+
+    def _on_press(self, _event=None) -> None:
+        if self._enabled:
+            self._pressed = True
+            self._draw()
+
+    def _on_release(self, event=None) -> None:
+        if not self._pressed:
+            return
+        self._pressed = False
+        self._draw()
+        if not self._enabled:
+            return
+        if event is None or (0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()):
+            self._on_click()
 
     def _on_click(self, _event=None) -> None:
         if self._enabled and self._command:
@@ -146,11 +190,19 @@ class Pill(tk.Canvas):
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
+        if not enabled:
+            self._pressed = False
         self.configure(cursor="hand2" if enabled else "arrow")
         self._draw()
 
     def set_text(self, text: str) -> None:
         self._text = text
+        if self._auto_width:
+            self.configure(width=self._measure_width(text))
+        self._draw()
+
+    def set_fg(self, color: str | None) -> None:
+        self._fg_override = color
         self._draw()
 
     def _draw(self) -> None:
@@ -160,9 +212,14 @@ class Pill(tk.Canvas):
         if width <= 2:
             return
         if self._primary:
-            fill = T.ACCENT if self._enabled else T.BORDER_STRONG
-            if self._hover and self._enabled:
+            if not self._enabled:
+                fill = T.BORDER_STRONG
+            elif self._pressed:
+                fill = T.ACCENT_PRESSED
+            elif self._hover:
                 fill = T.ACCENT_HOVER
+            else:
+                fill = T.ACCENT
             outline = fill
             text_color = T.ACCENT_FG
         elif self._danger:
@@ -170,22 +227,173 @@ class Pill(tk.Canvas):
                 fill = T.CARD_MUTED
                 outline = T.BORDER
                 text_color = T.TEXT_FAINT
+            elif self._pressed:
+                fill = T.DANGER_PRESSED
+                outline = T.DANGER
+                text_color = T.DANGER
+            elif self._hover:
+                fill = T.DANGER_BG
+                outline = T.DANGER
+                text_color = T.DANGER
             else:
-                fill = T.DANGER_BG if self._hover else T.CARD
-                outline = T.DANGER if self._hover else T.DANGER_BORDER
+                fill = T.CARD
+                outline = T.DANGER_BORDER
                 text_color = T.DANGER
         elif self._ghost:
-            fill = T.SURFACE_HOVER if (self._hover and self._enabled) else str(self["bg"])
+            if not self._enabled:
+                fill = str(self["bg"])
+                text_color = T.TEXT_FAINT
+            elif self._pressed:
+                fill = T.SURFACE_PRESSED
+                text_color = T.TEXT
+            elif self._hover:
+                fill = T.SURFACE_HOVER
+                text_color = T.TEXT
+            else:
+                fill = str(self["bg"])
+                text_color = T.TEXT_MUTED
             outline = ""
-            text_color = T.TEXT if self._enabled else T.TEXT_FAINT
         else:
-            fill = T.CARD_MUTED if not self._hover or not self._enabled else T.SURFACE_HOVER
-            outline = T.BORDER_STRONG if self._enabled else T.BORDER
-            text_color = T.TEXT if self._enabled else T.TEXT_FAINT
+            if not self._enabled:
+                fill = T.CARD_MUTED
+                outline = T.BORDER
+                text_color = T.TEXT_FAINT
+            elif self._pressed:
+                fill = T.SURFACE_PRESSED
+                outline = T.BORDER_STRONG
+                text_color = T.TEXT
+            elif self._hover:
+                fill = T.SURFACE_HOVER
+                outline = T.BORDER_STRONG
+                text_color = T.TEXT
+            else:
+                fill = T.CARD
+                outline = T.BORDER_STRONG
+                text_color = T.TEXT
+        if self._enabled and self._fg_override:
+            text_color = self._fg_override
         round_rect(self, 1, 1, width - 1, height - 1, min(height // 2, T.RADIUS_PILL),
                    fill=fill, outline=outline, width=1 if outline else 0)
-        self.create_text(width // 2, height // 2, text=self._text,
+        dy = 1 if (self._pressed and self._enabled) else 0
+        self.create_text(width // 2, height // 2 + dy, text=self._text,
                          fill=text_color, font=self._font)
+
+
+class SlimScrollbar(tk.Canvas):
+    """极简细长圆角滚动条：无上下箭头，内容未超出时不显示，悬停与拖拽时略微加粗。"""
+
+    def __init__(
+        self,
+        master,
+        command: Callable | None = None,
+        *,
+        width: int = 10,
+        trough_bg: str = T.CARD,
+        min_thumb: int = 28,
+    ) -> None:
+        super().__init__(master, width=width, bg=trough_bg, highlightthickness=0, bd=0)
+        self._command = command
+        self._trough_bg = trough_bg
+        self._min_thumb = min_thumb
+        self._first = 0.0
+        self._last = 1.0
+        self._hover = False
+        self._dragging = False
+        self._drag_offset = 0.0
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _is_scrollable(self) -> bool:
+        return not (self._first <= 0.0001 and self._last >= 0.9999)
+
+    def set(self, first: str | float, last: str | float) -> None:
+        try:
+            f = max(0.0, min(1.0, float(first)))
+            l = max(f, min(1.0, float(last)))
+        except (TypeError, ValueError):
+            return
+        self._first = f
+        self._last = l
+        self.configure(cursor="hand2" if self._is_scrollable() else "arrow")
+        self._draw()
+
+    def _thumb_bounds(self, height: int) -> tuple[float, float]:
+        pad = 3.0
+        usable = max(1.0, height - pad * 2)
+        span = max(0.02, self._last - self._first)
+        thumb_h = max(float(self._min_thumb), span * usable)
+        thumb_h = min(usable, thumb_h)
+        max_top = pad + max(0.0, usable - thumb_h)
+        denom = max(1e-6, 1.0 - span)
+        ratio = min(1.0, max(0.0, self._first / denom))
+        y1 = pad + ratio * (max_top - pad)
+        return y1, y1 + thumb_h
+
+    def _on_enter(self, _event=None) -> None:
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _event=None) -> None:
+        self._hover = False
+        self._draw()
+
+    def _on_press(self, event) -> None:
+        if not self._is_scrollable() or self._command is None:
+            return
+        h = max(1, self.winfo_height())
+        y1, y2 = self._thumb_bounds(h)
+        if y1 <= event.y <= y2:
+            self._dragging = True
+            self._drag_offset = event.y - y1
+            self._draw()
+        else:
+            pad = 3.0
+            usable = max(1.0, h - pad * 2)
+            thumb_h = y2 - y1
+            target = (event.y - pad - thumb_h / 2.0) / max(1.0, usable - thumb_h)
+            span = max(0.0, self._last - self._first)
+            frac = max(0.0, min(1.0 - span, target * (1.0 - span)))
+            self._command("moveto", frac)
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging or self._command is None:
+            return
+        h = max(1, self.winfo_height())
+        pad = 3.0
+        usable = max(1.0, h - pad * 2)
+        y1, y2 = self._thumb_bounds(h)
+        thumb_h = y2 - y1
+        track = max(1.0, usable - thumb_h)
+        pos = max(0.0, min(1.0, (event.y - pad - self._drag_offset) / track))
+        span = max(0.0, self._last - self._first)
+        self._command("moveto", pos * (1.0 - span))
+
+    def _on_release(self, _event=None) -> None:
+        if self._dragging:
+            self._dragging = False
+            self._draw()
+
+    def _draw(self) -> None:
+        self.delete("all")
+        if not self._is_scrollable():
+            return
+        w = self.winfo_width() or int(self["width"])
+        h = self.winfo_height()
+        if w < 4 or h < 12:
+            return
+        y1, y2 = self._thumb_bounds(h)
+        thick = 6.0 if (self._hover or self._dragging) else 4.0
+        x1 = (w - thick) / 2.0
+        x2 = x1 + thick
+        color = (
+            T.SCROLL_THUMB_ACTIVE if self._dragging
+            else (T.SCROLL_THUMB_HOVER if self._hover else T.SCROLL_THUMB)
+        )
+        round_rect(self, x1, y1, x2, y2, thick / 2.0, fill=color, outline="")
 
 
 class ScrollFrame(tk.Frame):
@@ -195,9 +403,7 @@ class ScrollFrame(tk.Frame):
         super().__init__(master, bg=bg, **kwargs)
         self._canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self._canvas.pack(side="left", fill="both", expand=True)
-        self._bar = tk.Scrollbar(self, orient="vertical", command=self._canvas.yview,
-                                 width=8, bd=0, relief="flat", troughcolor=T.BG,
-                                 bg=T.BORDER, activebackground=T.BORDER_STRONG)
+        self._bar = SlimScrollbar(self, command=self._canvas.yview, trough_bg=bg)
         self._bar.pack(side="right", fill="y")
         self._canvas.configure(yscrollcommand=self._on_scroll)
         self.body = tk.Frame(self._canvas, bg=bg)
@@ -215,11 +421,6 @@ class ScrollFrame(tk.Frame):
         self._sync()
 
     def _on_scroll(self, first: str, last: str) -> None:
-        # 内容不足一屏时隐藏滚动条，避免出现一条没用的灰条
-        if float(first) <= 0.0 and float(last) >= 1.0:
-            self._bar.pack_forget()
-        elif not self._bar.winfo_ismapped():
-            self._bar.pack(side="right", fill="y")
         self._bar.set(first, last)
 
     def _bind_wheel(self, _event=None) -> None:
@@ -500,7 +701,7 @@ class SegmentControl(tk.Frame):
         master_bg: str = T.BG,
         font_size: int = T.SIZE_TINY,
     ) -> None:
-        super().__init__(master, bg=T.BG_ALT, padx=2, pady=2)
+        super().__init__(master, bg=T.BG_ALT, padx=2, pady=2, highlightthickness=1, highlightbackground=T.BORDER)
         self._items = list(items)
         self._on_change = on_change
         self._current = initial if initial in self._items else (self._items[0] if self._items else "")
@@ -517,8 +718,17 @@ class SegmentControl(tk.Frame):
             )
             lbl.pack(side="left", padx=1)
             lbl.bind("<Button-1>", lambda _e, v=item: self.select(v))
+            lbl.bind("<Enter>", lambda _e, v=item: self._on_hover(v, True))
+            lbl.bind("<Leave>", lambda _e, v=item: self._on_hover(v, False))
             self._buttons[item] = lbl
         self._sync()
+
+    def _on_hover(self, item: str, inside: bool) -> None:
+        if not self._enabled or item == self._current:
+            return
+        lbl = self._buttons.get(item)
+        if lbl is not None:
+            lbl.configure(bg=T.SURFACE_HOVER if inside else T.BG_ALT)
 
     @property
     def current(self) -> str:
@@ -661,8 +871,17 @@ class ChipGroup(tk.Frame):
             )
             lbl.pack(side="left", padx=(0, 6))
             lbl.bind("<Button-1>", lambda _e, v=item: self.toggle(v))
+            lbl.bind("<Enter>", lambda _e, v=item: self._on_hover(v, True))
+            lbl.bind("<Leave>", lambda _e, v=item: self._on_hover(v, False))
             self._labels[item] = lbl
         self._sync_styles()
+
+    def _on_hover(self, item: str, inside: bool) -> None:
+        if item in self._selected:
+            return
+        lbl = self._labels.get(item)
+        if lbl is not None:
+            lbl.configure(bg=T.SURFACE_HOVER if inside else T.CARD_MUTED)
 
     def toggle(self, item: str) -> None:
         if item not in self._items:
@@ -695,3 +914,242 @@ class ChipGroup(tk.Frame):
                     fg=T.TEXT,
                     highlightbackground=T.BORDER_STRONG,
                 )
+
+
+class ToggleSwitch(tk.Canvas):
+    """极简拨动开关（iOS / Vercel 风格）：替代原生 tk.Checkbutton，支持平滑滑动动画。"""
+
+    def __init__(
+        self,
+        master,
+        text: str = "",
+        variable: tk.BooleanVar | None = None,
+        command: Callable[[bool], None] | None = None,
+        *,
+        master_bg: str | None = None,
+        font_size: int = T.SIZE_SMALL,
+        track_w: int = 34,
+        track_h: int = 18,
+    ) -> None:
+        self._text = text
+        self.variable = variable if variable is not None else tk.BooleanVar(value=False)
+        self._command = command
+        self._font_size = font_size
+        self._font = (T.FONT_FAMILY, font_size)
+        self._track_w = track_w
+        self._track_h = track_h
+        self._hover = False
+        self._enabled = True
+        self._knob_pos = 1.0 if self.variable.get() else 0.0
+        self._anim_id: str | None = None
+
+        if master_bg is None:
+            try:
+                master_bg = str(master.cget("bg"))
+            except Exception:
+                master_bg = T.CARD
+
+        text_w = 0
+        if text:
+            if _has_font():
+                try:
+                    text_w = tk.font.Font(family=T.FONT_FAMILY, size=font_size).measure(text)
+                except Exception:
+                    text_w = len(text) * font_size
+            else:
+                text_w = len(text) * font_size
+        total_w = track_w + (10 + text_w + 4 if text else 2)
+        total_h = max(track_h + 4, 22)
+
+        super().__init__(
+            master,
+            width=total_w,
+            height=total_h,
+            bg=master_bg,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self._trace_id = self.variable.trace_add("write", self._on_var_changed)
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Destroy>", self._on_destroy)
+        self._draw()
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        if self._anim_id is not None:
+            try:
+                self.after_cancel(self._anim_id)
+            except Exception:
+                pass
+            self._anim_id = None
+        if self._trace_id:
+            try:
+                self.variable.trace_remove("write", self._trace_id)
+            except Exception:
+                pass
+            self._trace_id = ""
+
+    def get(self) -> bool:
+        return bool(self.variable.get())
+
+    def set(self, value: bool) -> None:
+        self.variable.set(bool(value))
+
+    def toggle(self) -> None:
+        if not self._enabled:
+            return
+        new_val = not bool(self.variable.get())
+        self.variable.set(new_val)
+        if callable(self._command):
+            self._command(new_val)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        self.configure(cursor="hand2" if enabled else "arrow")
+        self._draw()
+
+    def _on_enter(self, _event=None) -> None:
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _event=None) -> None:
+        self._hover = False
+        self._draw()
+
+    def _on_click(self, _event=None) -> None:
+        self.toggle()
+
+    def _on_var_changed(self, *_args) -> None:
+        target = 1.0 if self.variable.get() else 0.0
+        self._animate_to(target)
+
+    def _animate_to(self, target: float) -> None:
+        if self._anim_id is not None:
+            try:
+                self.after_cancel(self._anim_id)
+            except Exception:
+                pass
+            self._anim_id = None
+        step_size = 0.25
+        if abs(self._knob_pos - target) <= step_size:
+            self._knob_pos = target
+            self._draw()
+            return
+        self._knob_pos += step_size if target > self._knob_pos else -step_size
+        self._draw()
+        try:
+            self._anim_id = self.after(14, lambda: self._animate_to(target))
+        except tk.TclError:
+            self._anim_id = None
+
+    def _draw(self) -> None:
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
+        h = self.winfo_height() or max(self._track_h + 4, 22)
+        ty1 = (h - self._track_h) / 2.0
+        ty2 = ty1 + self._track_h
+        tx1 = 1.0
+        tx2 = tx1 + self._track_w
+
+        is_on = bool(self.variable.get())
+        if not self._enabled:
+            track_color = T.BORDER
+        elif is_on:
+            track_color = T.TOGGLE_ON_HOVER if self._hover else T.TOGGLE_ON
+        else:
+            track_color = T.TOGGLE_OFF_HOVER if self._hover else T.TOGGLE_OFF
+
+        round_rect(self, tx1, ty1, tx2, ty2, self._track_h / 2.0, fill=track_color, outline="")
+
+        pad = 2.0
+        d = self._track_h - pad * 2.0
+        kx = tx1 + pad + self._knob_pos * (self._track_w - self._track_h)
+        ky = ty1 + pad
+        self.create_oval(kx, ky, kx + d, ky + d, fill=T.CARD, outline="")
+
+        if self._text:
+            fg = T.TEXT_FAINT if not self._enabled else (T.TEXT if (is_on or self._hover) else T.TEXT_MUTED)
+            self.create_text(tx2 + 8, h / 2.0, text=self._text, anchor="w", fill=fg, font=self._font)
+
+
+class ModernEntry(tk.Frame):
+    """现代输入框：带内边距、悬停描边与聚焦纯黑高亮。"""
+
+    def __init__(
+        self,
+        master,
+        textvariable: tk.Variable | None = None,
+        *,
+        font_size: int = T.SIZE_BODY,
+        bg: str = T.CARD,
+    ) -> None:
+        super().__init__(
+            master,
+            bg=bg,
+            highlightthickness=1,
+            highlightbackground=T.BORDER,
+            highlightcolor=T.ACCENT,
+            padx=8,
+            pady=4,
+        )
+        self._focused = False
+        self._hover = False
+        self.entry = tk.Entry(
+            self,
+            textvariable=textvariable,
+            bg=bg,
+            fg=T.TEXT,
+            insertbackground=T.ACCENT,
+            selectbackground=T.BG_ALT,
+            selectforeground=T.TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(T.FONT_FAMILY, font_size),
+        )
+        self.entry.pack(fill="x", expand=True)
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.entry.bind("<Enter>", self._on_enter)
+        self.entry.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", lambda _e: self.entry.focus_set())
+
+    def _sync_border(self) -> None:
+        if self._focused:
+            color = T.ACCENT
+        elif self._hover:
+            color = T.BORDER_STRONG
+        else:
+            color = T.BORDER
+        self.configure(highlightbackground=color)
+
+    def _on_focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._sync_border()
+
+    def _on_focus_out(self, _event=None) -> None:
+        self._focused = False
+        self._sync_border()
+
+    def _on_enter(self, _event=None) -> None:
+        self._hover = True
+        self._sync_border()
+
+    def _on_leave(self, _event=None) -> None:
+        self._hover = False
+        self._sync_border()
+
+    def get(self) -> str:
+        return self.entry.get()
+
+    def focus_set(self) -> None:
+        self.entry.focus_set()
