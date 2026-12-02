@@ -44,7 +44,21 @@ _NOISE_SUBSTRINGS = (
 _VIEWER_NOISE = {
     "抢票攻略", "去设置", "大麦想看", "特惠购票", "帮助想看", "全部视频",
     "演唱会", "音乐节", "总票代", "优惠说明", "重要通知", "条件退",
+    "帮助", "全部", "预约", "热卖", "播放", "想看", "分享", "客服", "详情",
 }
+_VIEWER_BAD_SUFFIXES = ("站", "节", "会", "票", "退", "售", "卖", "约", "频", "助", "部", "放", "折", "起", "馆", "场", "区", "路")
+
+
+def is_plausible_viewer_name(name: str) -> bool:
+    """判断字符串是否像真实中文观演人姓名，过滤 UI 按钮与城市站名。"""
+    s = (name or "").strip()
+    if not _CN_NAME_RE.match(s):
+        return False
+    if s in _UI_NOISE or s in _VIEWER_NOISE:
+        return False
+    if s.endswith(_VIEWER_BAD_SUFFIXES):
+        return False
+    return True
 
 _PLATFORM_TEXT_HINTS = (
     ("大麦", "damai"),
@@ -73,14 +87,31 @@ class ExtractedPage:
     raw_count: int = 0
 
 
+_CATEGORY_PREFIX_RE = re.compile(
+    r"^(?:演唱会|音乐节|音乐会|话剧歌剧|话剧|舞台剧|脱口秀|体育赛事|展览休闲|Livehouse|戏曲|亲子|总票代)\s*",
+    re.IGNORECASE,
+)
+
+
+def _clean_show_title(title: str) -> str:
+    """去掉大麦详情页左上角分类角标（如「演唱会」「总票代」）前缀。"""
+    text = (title or "").strip()
+    while True:
+        nxt = _CATEGORY_PREFIX_RE.sub("", text, count=1).strip()
+        if nxt == text:
+            break
+        text = nxt
+    return text
+
+
 def extract_keyword(title: str) -> str:
     """从演出全名中自动提取适合作为详情页校验的关键字（2~8 字）。"""
-    text = (title or "").strip()
+    text = _clean_show_title(title)
     if not text:
         return ""
     text = re.sub(r"^[^：:]{1,12}通知[：:]\s*", "", text)
     text = re.sub(r"^[【\[][^】\]]{1,10}[】\]]\s*", "", text)
-    # 去掉开头的「杭州·」「北京丨」等城市前缀
+    # 去掉开头的「杭州·」「广州·」「北京丨」等城市前缀
     text = re.sub(r"^[\u4e00-\u9fa5]{2,4}[·•丨|]\s*", "", text)
     part = re.split(r"[\s\-—–|｜/·(（【「『《：:]+", text)[0].strip()
     if len(part) >= 2:
@@ -216,10 +247,20 @@ def parse_page_boxes(
     platform_id = _detect_platform(package_name, all_texts)
     sale_time = _parse_sale_time(all_texts, ref_now)
 
+    # 收集页面中的价格区间上下限（如 ￥399-1699），避免把拆散的 399 / 1699 误当成单档票价
+    range_bounds: set[str] = set()
+    for t in all_texts:
+        for rm in _PRICE_RANGE_RE.finditer(t):
+            nums = re.findall(r"\d{2,5}", rm.group(0))
+            range_bounds.update(nums)
+
     sessions: list[str] = []
     prices: list[str] = []
     title_candidates: list[OcrBox] = []
-    viewer_context = any(k in t for t in all_texts for k in ("选择观演人", "实名观演人", "添加观演人"))
+    is_detail_page = any(k in t for t in all_texts for k in ("人想看", "抢票攻略", "特惠购票", "全部视频"))
+    viewer_context = (not is_detail_page) and any(
+        k in t for t in all_texts for k in ("选择观演人", "实名观演人", "添加观演人")
+    )
     viewers: list[str] = []
 
     for box in all_boxes:
@@ -229,14 +270,19 @@ def parse_page_boxes(
         if any(noise in text for noise in _NOISE_SUBSTRINGS):
             continue
 
-        if _SESSION_RE.search(text) and not any(k in text for k in _SALE_KEYWORDS) and len(text) <= 42:
-            sessions.append(text)
+        if _SESSION_RE.search(text) and not any(k in text for k in _SALE_KEYWORDS) and len(text) <= 45:
+            clean_sess = re.sub(r"[\s|丨｜,，]+约\s*\d+\s*分钟.*$", "", text).strip()
+            if clean_sess:
+                sessions.append(clean_sess)
             continue
 
         if not _PRICE_RANGE_RE.search(text):
             m_tier = _PRICE_TIER_RE.match(text)
             if m_tier:
                 val = int(m_tier.group(1))
+                # 纯数字且恰好是详情页价格区间端点的，忽略
+                if text.isdigit() and text in range_bounds:
+                    continue
                 if 50 <= val <= 20000:
                     prices.append(text)
                 continue
@@ -247,7 +293,7 @@ def parse_page_boxes(
                     prices.append(text)
                 continue
 
-        if viewer_context and _CN_NAME_RE.match(text) and text not in _UI_NOISE and text not in _VIEWER_NOISE:
+        if viewer_context and is_plausible_viewer_name(text):
             viewers.append(text)
             continue
 
@@ -257,7 +303,7 @@ def parse_page_boxes(
     show_name = ""
     if title_candidates:
         best = max(title_candidates, key=lambda b: (_score_title(b, screen_height), len(b.text)))
-        show_name = best.text
+        show_name = _clean_show_title(best.text) or best.text
 
     keyword = extract_keyword(show_name) if show_name else ""
 

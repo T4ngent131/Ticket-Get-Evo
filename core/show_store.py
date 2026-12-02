@@ -246,6 +246,25 @@ def viewers_library_path(directory: Path | None = None) -> Path:
     return base.parent / "viewers.json" if base.name == "shows" else base / "viewers.json"
 
 
+def sanitize_viewer_names(names: list[str]) -> list[str]:
+    """过滤历史误存的 UI 词/城市站名，保留真实观演人姓名。"""
+    from core.page_extractor import _UI_NOISE, _VIEWER_BAD_SUFFIXES, _VIEWER_NOISE
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in names:
+        name = str(raw).strip()
+        if not name or name in seen:
+            continue
+        if name in _UI_NOISE or name in _VIEWER_NOISE:
+            continue
+        if any(name.endswith(sfx) for sfx in _VIEWER_BAD_SUFFIXES) and len(name) <= 4:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
 def load_saved_viewers(directory: Path | None = None) -> list[str]:
     path = viewers_library_path(directory)
     if not path.is_file():
@@ -253,7 +272,11 @@ def load_saved_viewers(directory: Path | None = None) -> list[str]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, list):
-            return [str(x).strip() for x in data if str(x).strip()]
+            raw = [str(x).strip() for x in data if str(x).strip()]
+            cleaned = sanitize_viewer_names(raw)
+            if cleaned != raw:
+                save_saved_viewers(cleaned, directory)
+            return cleaned
     except Exception:
         pass
     return []
@@ -261,13 +284,7 @@ def load_saved_viewers(directory: Path | None = None) -> list[str]:
 
 def save_saved_viewers(viewers: list[str], directory: Path | None = None) -> None:
     path = viewers_library_path(directory)
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for v in viewers:
-        name = str(v).strip()
-        if name and name not in seen:
-            seen.add(name)
-            cleaned.append(name)
+    cleaned = sanitize_viewer_names(viewers)
     path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -278,5 +295,6 @@ def add_saved_viewers(names: list[str], directory: Path | None = None) -> list[s
         cleaned = str(n).strip()
         if cleaned and cleaned not in merged:
             merged.append(cleaned)
-    save_saved_viewers(merged, directory)
-    return merged
+    final = sanitize_viewer_names(merged)
+    save_saved_viewers(final, directory)
+    return final

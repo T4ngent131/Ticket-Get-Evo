@@ -16,6 +16,7 @@ class PageExtractorTest(unittest.TestCase):
     def test_extract_keyword_strips_city_prefix(self) -> None:
         self.assertEqual(extract_keyword("【广州】2026示例歌手巡回演唱会-广州站"), "2026示例歌手")
         self.assertEqual(extract_keyword("周杰伦嘉年华世界巡回演唱会"), "周杰伦嘉年华世界")
+        self.assertEqual(extract_keyword("演唱会广州·梁咏琪 LOVE GiGi爱自己 巡回演唱会-广州站"), "梁咏琪")
 
     def test_parse_damai_detail_and_ticket_texts(self) -> None:
         texts = [
@@ -73,6 +74,31 @@ class PageExtractorTest(unittest.TestCase):
         self.assertEqual(page.keyword, "单依纯")
         self.assertEqual(page.sale_time, "2026-12-03 13:18:00")
         self.assertIn("¥680", page.prices)
+
+    def test_detail_page_strips_duration_filters_range_bounds_and_cleans_viewer_noise(self) -> None:
+        texts = [
+            "【杭州】某歌手2026演唱会",
+            "2026.12.05周六19:00 | 约120分钟",
+            "￥399-1699",
+            "399",
+            "1699",
+            "全部视频",
+            "帮助",
+            "广州站",
+            "预约",
+            "特惠购票",
+            "123人想看",
+        ]
+        page = parse_page_texts(texts, package_name="cn.damai")
+        self.assertEqual(page.sessions, ["2026.12.05周六19:00"])
+        self.assertEqual(page.prices, [])
+        self.assertEqual(page.viewers, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shows_dir = Path(tmp) / "shows"
+            shows_dir.mkdir()
+            merged = add_saved_viewers(["谭聪宜", "帮助", "全部视频", "广州站", "预约"], shows_dir)
+            self.assertEqual(merged, ["谭聪宜"])
 
 
 if __name__ == "__main__":
