@@ -25,7 +25,7 @@ submit_order_button:   # 订单页「提交订单/立即支付」上一步的提
   resource_id: ""
   texts: ["立即提交", "提交订单", "确认订单"]
 payment_page_markers:  # 出现任一 = 已到付款页 = 成功，脚本立即停
-  texts: ["立即支付", "确认付款", "支付剩余时间"]
+  texts: ["立即支付", "确认付款", "立即付款", "支付剩余时间", "实付款", "支付宝付款"]
 slider_markers:        # 出现任一 = 滑块/验证，转人工
   texts: ["滑块", "请拖动", "安全验证", "验证码"]
 seat_page_markers:     # 出现任一 = 选座页，转人工（seat.mode=manual 或 no_seat 时意外进入也转）

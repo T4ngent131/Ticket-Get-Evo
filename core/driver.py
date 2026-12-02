@@ -246,12 +246,20 @@ class Driver:
             img = shot_fn()
             finder = self._ocr_finder
             if finder is None and region_bottom_ratio is None:
-                from core.ocr import match_boxes_center, recognize_image
+                from core.ocr import OcrBox, match_boxes_center, recognize_image
 
-                res = recognize_image(img, crop_top_ratio=0.0, min_confidence=0.45, max_side=960)
-                if res.boxes:
-                    self._ocr_cache = (self._monotonic(), res.boxes)
-                hit = match_boxes_center(res.boxes, texts, exact=exact)
+                # 选票区集中在屏幕 18%~78% 纵向区域，裁掉上下无关区可大幅提速 OCR
+                w, h = img.size
+                offset_y = int(h * 0.18)
+                crop_img = img.crop((0, offset_y, w, int(h * 0.78)))
+                res = recognize_image(crop_img, crop_top_ratio=0.0, min_confidence=0.45, max_side=820)
+                mapped_boxes = [
+                    OcrBox(b.text, b.x1, b.y1 + offset_y, b.x2, b.y2 + offset_y, b.confidence, b.source)
+                    for b in res.boxes
+                ]
+                if mapped_boxes:
+                    self._ocr_cache = (self._monotonic(), mapped_boxes)
+                hit = match_boxes_center(mapped_boxes, texts, exact=exact)
             else:
                 if finder is None:
                     from core.ocr import find_text_center

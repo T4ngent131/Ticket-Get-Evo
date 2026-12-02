@@ -377,11 +377,12 @@ def find_text_center(
     *,
     exact: bool = False,
     region_bottom_ratio: float | None = None,
-    max_side: int = 960,
+    region_band: tuple[float, float] | None = None,
+    max_side: int = 860,
 ) -> tuple[int, int, str] | None:
     """在截图中查找目标文案的中心坐标 `(cx, cy, matched_text)`。
 
-    当指定 `region_bottom_ratio`（例如 0.22）时，仅识别屏幕底部区域并将坐标映射回全屏，提速 4~6 倍。
+    支持 `region_bottom_ratio`（底部裁剪）或 `region_band=(top_ratio, bottom_ratio)`（中部裁剪），大幅减少像素提速 OCR。
     """
     cleaned = [t.strip() for t in targets if t and t.strip()]
     if not cleaned or image is None:
@@ -389,10 +390,15 @@ def find_text_center(
 
     work = image
     offset_y = 0
+    w, h = image.size
     if region_bottom_ratio is not None and 0.05 <= region_bottom_ratio < 1.0:
-        w, h = image.size
         offset_y = int(h * (1.0 - region_bottom_ratio))
         work = image.crop((0, offset_y, w, h))
+    elif region_band is not None:
+        top_r, bot_r = region_band
+        if 0.0 <= top_r < bot_r <= 1.0:
+            offset_y = int(h * top_r)
+            work = image.crop((0, offset_y, w, int(h * bot_r)))
 
     res = recognize_image(work, crop_top_ratio=0.0, min_confidence=0.45, max_side=max_side)
     if not res.boxes:
