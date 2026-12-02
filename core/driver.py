@@ -253,6 +253,34 @@ class Driver:
         return int((time.perf_counter() - start) * 1000)
 
     # ------------------------------------------------------------ 对外接口
+    def click_point(self, x: int, y: int, label: str = "fast_point") -> StepResult:
+        """直接按预缓存坐标点击一次（毫秒级直击，跳过控件树查找）。"""
+        start = time.perf_counter()
+        click_fn = getattr(self.device, "click_point", None)
+        if not callable(click_fn):
+            return StepResult(False, self._elapsed(start), "no_click_point")
+        if click_fn(int(x), int(y)):
+            self.invalidate_frame()
+            return StepResult(True, self._elapsed(start), label)
+        return StepResult(False, self._elapsed(start), "click_failed")
+
+    def locate_by_name(self, name: str) -> tuple[int, int] | None:
+        """预热阶段提前定位控件屏幕中心坐标 `(cx, cy)`，供开票瞬间毫秒级直击。"""
+        selector = self.selectors.get(name)
+        if selector.resource_id:
+            try:
+                obj = self.d(resourceId=selector.resource_id)
+                if self._exists(obj):
+                    info = getattr(obj, "info", {}) or {}
+                    bounds = info.get("bounds") or {}
+                    if isinstance(bounds, dict) and {"left", "top", "right", "bottom"} <= bounds.keys():
+                        cx = (int(bounds["left"]) + int(bounds["right"])) // 2
+                        cy = (int(bounds["top"]) + int(bounds["bottom"])) // 2
+                        return cx, cy
+            except Exception:
+                pass
+        return None
+
     def click_by_name(self, name: str, timeout_ms: int = CLICK_TIMEOUT_MS) -> StepResult:
         """点击 selectors 里的一个逻辑控件。
 

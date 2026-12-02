@@ -108,6 +108,17 @@ class Flow:
         self.steps: list[StepLog] = []
         self._risk_seen: set[str] = set()
         self.retry_interval_ms = effective_retry_ms(cfg)
+        self._cached_buy_point: tuple[int, int] | None = None
+
+    def _prefetch_buy_point(self) -> None:
+        locate_fn = getattr(self.driver, "locate_by_name", None)
+        if callable(locate_fn):
+            try:
+                pt = locate_fn("buy_button")
+                if pt is not None:
+                    self._cached_buy_point = pt
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ 基础
     def _retry_interval_s(self) -> float:
@@ -177,11 +188,13 @@ class Flow:
                 raise PrecheckError(
                     f"当前页面未找到关键字「{self.cfg.show.keyword}」，请先在手机上打开目标演出详情页再运行"
                 )
+        self._prefetch_buy_point()
         self._record(State.READY, start, True, "detail_page_ok")
 
     def preheat(self) -> None:
         """开票前的预热回调：确认还在详情页 + 设备在线。"""
         self.logger.info("预热：确认设备在线并停在详情页")
+        self._prefetch_buy_point()
         if not self._page_has_keyword():
             self.logger.warning("预热时未在详情页（关键字「%s」未出现），尝试点进", self.cfg.show.keyword)
             try:
@@ -257,11 +270,14 @@ class Flow:
                 if not_started:
                     last_detail = "not_started"
                 else:
-                    result = self.driver.click_by_name("buy_button", timeout_ms=500)
+                    if attempt == 1 and self._cached_buy_point is not None and callable(getattr(self.driver, "click_point", None)):
+                        result = self.driver.click_point(*self._cached_buy_point, label="cached_buy_point")
+                    else:
+                        result = self.driver.click_by_name("buy_button", timeout_ms=500)
                     if not result.ok:
                         last_detail = result.detail or "buy_button_not_found"
                     else:
-                        self._sleep(0.05)
+                        self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
                         last_detail = "clicked"
             except TakeoverRequired:
                 raise
@@ -271,13 +287,13 @@ class Flow:
                 last_detail = f"error:{exc}"
                 self.logger.warning("BUYING 第 %d 次尝试异常：%s", attempt, exc)
 
-            # 点击后给页面一点时间跳转（最多 ~0.8 秒），再判断去向
+            # 点击后快速轮询判断页面去向（每 25ms 检查一次，最多 ~0.8 秒）
             next_state = None
             ready_at = self._now() + 0.8
             while next_state is None and self._now() < ready_at:
                 next_state = self._classify_after_buy()
                 if next_state is None:
-                    self._sleep(0.08)
+                    self._sleep(0.025)
             if next_state is not None:
                 self._record(State.BUYING, start, True, f"attempt={attempt} {last_detail}")
                 return next_state
@@ -338,7 +354,7 @@ class Flow:
                 else:
                     # 大麦等自绘选票页 XML 中场次文字可能为空，若处于选票页直接尝试 click_text（触发 OCR 兜底）
                     if self.driver.exists_by_name("session_option") or self.driver.exists_by_name("confirm_button"):
-                        result = self.driver.click_text(session, timeout_ms=100)
+                        result = self.driver.click_text(session, timeout_ms=0)
                         if result.ok:
                             self.logger.info("已选场次：%s", session)
                             self._record(State.SELECT_SESSION, start, True, f"session={session}")
@@ -378,7 +394,7 @@ class Flow:
                             return self._after_price_selected()
                         self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
                     elif in_sku_page:
-                        result = self.driver.click_text(price, timeout_ms=100)
+                        result = self.driver.click_text(price, timeout_ms=0)
                         if result.ok:
                             self.logger.info("已选票档：%s", price)
                             self._record(State.SELECT_PRICE, start, True, f"price={price}")
