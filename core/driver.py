@@ -120,6 +120,7 @@ class Driver:
         self._frame_tried = False
         self._enable_ocr_fallback = enable_ocr_fallback
         self._ocr_finder = ocr_finder
+        self._ocr_cache: tuple[float, list] | None = None
 
     # ------------------------------------------------------------ 单帧快照
     @contextmanager
@@ -217,6 +218,7 @@ class Driver:
         *,
         exact: bool,
         region_bottom_ratio: float | None = None,
+        reuse_cache: bool = False,
     ) -> tuple[bool, str]:
         """XML 找不到控件时的 OCR 坐标点击兜底（正常命中 XML 时零开销）。"""
         if not self._enable_ocr_fallback or not texts:
@@ -226,16 +228,39 @@ class Driver:
         if not callable(shot_fn) or not callable(click_fn):
             return False, ""
         try:
+            # 若同页刚刚跑过全屏 OCR（例如选场次紧接着选票档），先直接查缓存坐标，省掉 ~2 秒重复识别
+            if reuse_cache and self._ocr_cache is not None:
+                cached_at, cached_boxes = self._ocr_cache
+                if (self._monotonic() - cached_at) <= 4.0 and cached_boxes:
+                    from core.ocr import match_boxes_center
+
+                    hit_cached = match_boxes_center(cached_boxes, texts, exact=exact)
+                    if hit_cached is not None:
+                        cx, cy, matched = hit_cached
+                        if click_fn(cx, cy):
+                            self.invalidate_frame()
+                            if self.logger is not None:
+                                self.logger.info("OCR 缓存命中「%s」并点击 (%d, %d)", matched, cx, cy)
+                            return True, f"ocr_cache:{matched}"
+
             img = shot_fn()
             finder = self._ocr_finder
-            if finder is None:
-                from core.ocr import find_text_center
+            if finder is None and region_bottom_ratio is None:
+                from core.ocr import match_boxes_center, recognize_image
 
-                finder = find_text_center
-            try:
-                hit = finder(img, texts, exact=exact, region_bottom_ratio=region_bottom_ratio)
-            except TypeError:
-                hit = finder(img, texts, exact=exact)
+                res = recognize_image(img, crop_top_ratio=0.0, min_confidence=0.45, max_side=960)
+                if res.boxes:
+                    self._ocr_cache = (self._monotonic(), res.boxes)
+                hit = match_boxes_center(res.boxes, texts, exact=exact)
+            else:
+                if finder is None:
+                    from core.ocr import find_text_center
+
+                    finder = find_text_center
+                try:
+                    hit = finder(img, texts, exact=exact, region_bottom_ratio=region_bottom_ratio)
+                except TypeError:
+                    hit = finder(img, texts, exact=exact)
             if not hit:
                 return False, ""
             cx, cy, matched = hit
@@ -322,7 +347,7 @@ class Driver:
         attempts = [{"text": text}, {"textMatches": _exact_regex(text)}]
         obj, matched = self._find(attempts, timeout_ms)
         if obj is None:
-            ok, ocr_detail = self._ocr_click_candidates([text], exact=True)
+            ok, ocr_detail = self._ocr_click_candidates([text], exact=True, reuse_cache=True)
             if ok:
                 return StepResult(True, self._elapsed(start), ocr_detail)
             return StepResult(False, self._elapsed(start), "not_found")

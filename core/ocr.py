@@ -147,7 +147,13 @@ def _get_rapidocr():
             return None
 
 
-def _run_rapidocr(image, *, crop_top_ratio: float, min_confidence: float) -> list[OcrBox] | None:
+def _run_rapidocr(
+    image,
+    *,
+    crop_top_ratio: float,
+    min_confidence: float,
+    max_side: int = 1280,
+) -> list[OcrBox] | None:
     engine = _get_rapidocr()
     if engine is None:
         return None
@@ -164,8 +170,8 @@ def _run_rapidocr(image, *, crop_top_ratio: float, min_confidence: float) -> lis
 
     w, h = work.size
     scale = 1.0
-    if max(w, h) > 1280:
-        scale = 1280.0 / float(max(w, h))
+    if max(w, h) > max_side:
+        scale = float(max_side) / float(max(w, h))
         work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
 
     res, _ = engine(np.array(work))
@@ -283,11 +289,17 @@ def recognize_image(
     *,
     crop_top_ratio: float = 0.045,
     min_confidence: float = 0.45,
+    max_side: int = 1280,
 ) -> OcrResult:
     """对 PIL.Image 执行离线 OCR：优先 RapidOCR，失败时回退 Windows WinRT OCR。"""
     t0 = time.perf_counter()
     size = getattr(image, "size", (0, 0))
-    boxes = _run_rapidocr(image, crop_top_ratio=crop_top_ratio, min_confidence=min_confidence)
+    boxes = _run_rapidocr(
+        image,
+        crop_top_ratio=crop_top_ratio,
+        min_confidence=min_confidence,
+        max_side=max_side,
+    )
     if boxes is not None:
         return OcrResult(
             boxes=boxes,
@@ -332,12 +344,40 @@ def _norm_text(text: str) -> str:
     return re.sub(r"(\d)[./](\d)", r"\1-\2", s)
 
 
+def match_boxes_center(boxes: list[OcrBox], targets: list[str], *, exact: bool = False) -> tuple[int, int, str] | None:
+    """从已有 OcrBox 列表中匹配目标文案中心坐标（零 OCR 开销，供同页缓存复用）。"""
+    cleaned = [t.strip() for t in targets if t and t.strip()]
+    if not cleaned or not boxes:
+        return None
+    candidates = boxes + merge_same_line_boxes(boxes)
+    for target in cleaned:
+        tn = _norm_text(target)
+        tn_no_yuan = tn[:-1] if tn.endswith("元") and tn[:-1].isdigit() else tn
+        for box in candidates:
+            bn = _norm_text(box.text)
+            bn_clean = re.sub(r"(?:预售|热卖)$", "", bn)
+            bn_no_yuan = bn_clean[:-1] if bn_clean.endswith("元") and bn_clean[:-1].isdigit() else bn_clean
+            if bn == tn or bn_clean == tn or (tn_no_yuan.isdigit() and bn_no_yuan == tn_no_yuan):
+                return box.cx, box.cy, box.text
+    if exact:
+        return None
+    for target in cleaned:
+        tn = _norm_text(target)
+        if len(tn) < 2:
+            continue
+        for box in candidates:
+            if tn in _norm_text(box.text):
+                return box.cx, box.cy, box.text
+    return None
+
+
 def find_text_center(
     image,
     targets: list[str],
     *,
     exact: bool = False,
     region_bottom_ratio: float | None = None,
+    max_side: int = 960,
 ) -> tuple[int, int, str] | None:
     """在截图中查找目标文案的中心坐标 `(cx, cy, matched_text)`。
 
@@ -354,31 +394,11 @@ def find_text_center(
         offset_y = int(h * (1.0 - region_bottom_ratio))
         work = image.crop((0, offset_y, w, h))
 
-    res = recognize_image(work, crop_top_ratio=0.0, min_confidence=0.45)
+    res = recognize_image(work, crop_top_ratio=0.0, min_confidence=0.45, max_side=max_side)
     if not res.boxes:
         return None
 
-    candidates = res.boxes + merge_same_line_boxes(res.boxes)
-    # 1. 精确匹配优先（同时兼容末尾粘连「预售/热卖」及数字票档自带「元」字，如 "1088" 匹配 "1088元" 但不匹配 "1088元缺货登记"）
-    for target in cleaned:
-        tn = _norm_text(target)
-        tn_no_yuan = tn[:-1] if tn.endswith("元") and tn[:-1].isdigit() else tn
-        for box in candidates:
-            bn = _norm_text(box.text)
-            bn_clean = re.sub(r"(?:预售|热卖)$", "", bn)
-            bn_no_yuan = bn_clean[:-1] if bn_clean.endswith("元") and bn_clean[:-1].isdigit() else bn_clean
-            if bn == tn or bn_clean == tn or (tn_no_yuan.isdigit() and bn_no_yuan == tn_no_yuan):
-                return box.cx, box.cy + offset_y, box.text
-
-    if exact:
+    hit = match_boxes_center(res.boxes, cleaned, exact=exact)
+    if hit is None:
         return None
-
-    # 2. 包含匹配兜底
-    for target in cleaned:
-        tn = _norm_text(target)
-        if len(tn) < 2:
-            continue
-        for box in candidates:
-            if tn in _norm_text(box.text):
-                return box.cx, box.cy + offset_y, box.text
-    return None
+    return hit[0], hit[1] + offset_y, hit[2]

@@ -473,14 +473,16 @@ class Flow:
                 pass
             self._record(State.CONFIRM, start, False, result.detail or "confirm_not_found")
             self._takeover("viewer_confirm", "选票页确认按钮找不到，请人工确认订单页")
-        self._sleep(interval)
-        if self.driver.has_marker("payment_page_markers"):
-            self._record(State.CONFIRM, start, True, "payment")
-            return State.SUCCESS
-        if self.driver.has_marker("slider_markers"):
-            self._takeover("slider", "确认后出现验证")
+        self._sleep(0.08)
+        with _driver_frame(self.driver):
+            if self.driver.has_marker("payment_page_markers"):
+                self._record(State.CONFIRM, start, True, "payment")
+                return State.SUCCESS
+            if self.driver.has_marker("slider_markers"):
+                self._takeover("slider", "确认后出现验证")
+            need_viewer = self.hooks.viewer_required(self.driver)
         self._record(State.CONFIRM, start, True, "confirmed")
-        if not self.hooks.viewer_required(self.driver):
+        if not need_viewer:
             self.logger.info("当前 profile 检测不到观演人区，跳过观演人选择直接提交")
             return State.SUBMIT
         return State.SELECT_VIEWER
@@ -499,7 +501,7 @@ class Flow:
             else:
                 self.logger.warning("观演人「%s」不在当前页面", name)
             self._sleep(0.05)
-        self._sleep(interval)
+        self._sleep(0.05)
 
         count = self.driver.selected_viewer_count()
         if count is None:
