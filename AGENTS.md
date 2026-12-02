@@ -71,5 +71,4 @@ cmd start、bash 后台、换 ASCII 目录……四五轮才想到打一个 `--c
 ## 八、版本发布规范
 
 - 小改动与 UI 修复统一按 `0.0.x` 递增补丁号（如 `1.0.0 → 1.0.1 → 1.0.2`），同步更新 `core/version.py`、`pyproject.toml`、`tools/installer.iss`。
-- 每次发版使用 `tools/build_exe.py --installer` 重新构建安装包，并创建新的 GitHub Release Tag（不覆盖旧 Release，确保已安装客户端可触发在线静默升级）。
-- 每次完成代码改动并测试通过后，默认自动提交并推送至 `origin/main`（保持工作区干净）。
+- 每次完成代码改动并测试通过后，**默认只提交到本地 Git（如有需要可同步本机运行环境/安装版），不自动推送 GitHub、不自动发 Release**；仅在用户明确指示时再推送 `origin/main` 并按 `0.0.x` 发布新 GitHub Release Tag（不覆盖旧 Release）。
