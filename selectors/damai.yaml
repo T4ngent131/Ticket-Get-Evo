@@ -3,18 +3,19 @@
 # 场次/票档/观演人等动态文字不写在这里，走 Driver.click_text(文字)。
 # 抓取方法见 README「抓控件并回填 selectors」：真机停在目标页 → python tools/dump_ui.py → 回填 resource_id → 删掉 TODO。
 # 回填完一页后在这里记一行： # verified: 2026-xx-xx 详情页 @机型/安卓版本
-buy_button:            # 详情页「立即购票/立即预订」按钮，开售前可能是「开售提醒」
-  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
-  texts: ["立即购票", "立即预订", "立即购买"]
-session_option:        # 场次项是动态文字，不在此写 text，走 click_text(session)
-  resource_id: ""      # TODO: 待真机抓取 resourceId（场次列表项容器），当前用 text 匹配
-price_option:          # 票档项同上，走 click_text(price)
-  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
+# verified: 2026-12-02 详情页+选票页 @V1914A/cn.damai
+buy_button:            # 详情页「立即购票/立即预订/特惠购票」按钮，开售前可能是「开售提醒」
+  resource_id: ""      # 底部容器为 cn.damai:id/trade_project_detail_purchase_status_bar_container_fl（内含自绘文字，走 text + OCR 兜底）
+  texts: ["立即购票", "特惠购票", "立即预订", "立即购买", "选座购票"]
+session_option:        # 场次项是动态文字，不在此写 text，走 click_text(session) + OCR 兜底
+  resource_id: "cn.damai:id/ll_perform_item"
+price_option:          # 票档项同上，走 click_text(price) + OCR 兜底
+  resource_id: "cn.damai:id/ll_perform_item"
 quantity_plus:         # 数量 + 按钮（quantity=1 时可跳过）
   resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
   texts: ["+", "＋", "增加"]
 confirm_button:        # 选票页「确定/提交」按钮
-  resource_id: ""
+  resource_id: "cn.damai:id/btn_buy_view"
   texts: ["确定", "提交", "确认"]
 viewer_checkbox:       # 观演人勾选，走 click_text(姓名) 点其行/勾选框
   resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配

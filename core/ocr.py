@@ -108,7 +108,7 @@ def merge_same_line_boxes(boxes: list[OcrBox], *, max_gap_ratio: float = 1.8) ->
         for nxt in row[1:]:
             avg_h = max(8.0, (cur.height + nxt.height) / 2.0)
             gap = nxt.x1 - cur.x2
-            if gap <= max_gap_ratio * avg_h:
+            if -0.35 * avg_h <= gap <= max_gap_ratio * avg_h:
                 sep = " " if _needs_space(cur.text.strip(), nxt.text.strip()) else ""
                 cur = OcrBox(
                     text=f"{cur.text.strip()}{sep}{nxt.text.strip()}",

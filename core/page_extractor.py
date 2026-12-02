@@ -37,7 +37,14 @@ _NOISE_SUBSTRINGS = (
     "WLAN", "信号满格", "正在充电", "http://", "https://", "通知：",
     "系统通知", "官网通知", "应用商店", "电池电量", "开发模式", "USB 调试",
     "人想看", "购票须知", "实名制", "不支持退", "有条件退", "满减", "优惠券",
+    "场次时间", "当地时间", "优惠说明", "抢票攻略", "全部视频", "大麦想看",
+    "预选本次", "仅供参考", "实际时长",
 )
+
+_VIEWER_NOISE = {
+    "抢票攻略", "去设置", "大麦想看", "特惠购票", "帮助想看", "全部视频",
+    "演唱会", "音乐节", "总票代", "优惠说明", "重要通知", "条件退",
+}
 
 _PLATFORM_TEXT_HINTS = (
     ("大麦", "damai"),
@@ -73,6 +80,8 @@ def extract_keyword(title: str) -> str:
         return ""
     text = re.sub(r"^[^：:]{1,12}通知[：:]\s*", "", text)
     text = re.sub(r"^[【\[][^】\]]{1,10}[】\]]\s*", "", text)
+    # 去掉开头的「杭州·」「北京丨」等城市前缀
+    text = re.sub(r"^[\u4e00-\u9fa5]{2,4}[·•丨|]\s*", "", text)
     part = re.split(r"[\s\-—–|｜/·(（【「『《：:]+", text)[0].strip()
     if len(part) >= 2:
         return part[:8]
@@ -210,7 +219,7 @@ def parse_page_boxes(
     sessions: list[str] = []
     prices: list[str] = []
     title_candidates: list[OcrBox] = []
-    viewer_context = any("观演人" in t or "身份证" in t for t in all_texts)
+    viewer_context = any(k in t for t in all_texts for k in ("选择观演人", "实名观演人", "添加观演人"))
     viewers: list[str] = []
 
     for box in all_boxes:
@@ -238,7 +247,7 @@ def parse_page_boxes(
                     prices.append(text)
                 continue
 
-        if viewer_context and _CN_NAME_RE.match(text) and text not in _UI_NOISE:
+        if viewer_context and _CN_NAME_RE.match(text) and text not in _UI_NOISE and text not in _VIEWER_NOISE:
             viewers.append(text)
             continue
 
