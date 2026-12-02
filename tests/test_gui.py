@@ -53,6 +53,32 @@ class ThemeTest(unittest.TestCase):
         # 背景应接近白而不是深色
         self.assertGreater(int(T.BG[1:3], 16), 200)
 
+    def test_no_legacy_native_tk_widgets_or_dialogs(self) -> None:
+        """门禁：gui/ 下禁止出现老式原生 Tk 控件或 simpledialog/messagebox。"""
+        import ast
+
+        forbidden_tk_attrs = {
+            "Checkbutton", "Radiobutton", "Button", "Scrollbar",
+            "OptionMenu", "Spinbox", "Menu",
+        }
+        forbidden_imports = {"simpledialog", "messagebox"}
+        violations: list[str] = []
+
+        for py_file in sorted((ROOT / "gui").glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "tkinter":
+                    for alias in node.names:
+                        if alias.name in forbidden_imports:
+                            violations.append(f"{py_file.name}:{node.lineno}: from tkinter import {alias.name}")
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "tk":
+                    if node.attr in forbidden_tk_attrs:
+                        violations.append(f"{py_file.name}:{node.lineno}: tk.{node.attr}")
+                    elif node.attr == "Entry" and py_file.name != "widgets.py":
+                        violations.append(f"{py_file.name}:{node.lineno}: raw tk.Entry outside widgets.py")
+
+        self.assertEqual(violations, [], f"发现禁止的原生控件/弹窗:\n" + "\n".join(violations))
+
 
 @unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")
 class WidgetTest(unittest.TestCase):
@@ -315,6 +341,32 @@ class WidgetTest(unittest.TestCase):
         w2 = int(pill["width"])
         self.assertGreater(w2, w1)
         self.assertEqual(pill._fg_override, T.OK)
+
+    def test_custom_modal_dialogs_and_select_popup(self) -> None:
+        from gui.dialogs import ConfirmDialog, TextInputDialog
+        from gui.widgets import ModernSelect
+        import tkinter as tk
+
+        inp = TextInputDialog(self.root, "输入", "请输入姓名", initial="张三")
+        self.root.update()
+        inp._var.set("李四")
+        inp._on_ok()
+        self.assertEqual(inp.result, "李四")
+
+        cfm = ConfirmDialog(self.root, "确认", "确定执行？", danger=True)
+        self.root.update()
+        cfm._on_cancel()
+        self.assertFalse(cfm.result)
+
+        var = tk.StringVar(value="大麦")
+        sel = ModernSelect(self.root, var, ["大麦", "猫眼"])
+        sel.pack()
+        self.root.update()
+        sel._open_menu()
+        self.assertIsNotNone(sel._popup)
+        sel._pick("猫眼")
+        self.assertEqual(var.get(), "猫眼")
+        self.assertIsNone(sel._popup)
 
 
 @unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")

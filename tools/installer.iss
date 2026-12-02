@@ -2,7 +2,7 @@
 ; 由 tools/build_exe.py --installer 自动调用
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.2"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\TicketBot"
@@ -30,6 +30,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=yes
+ChangesAssociations=yes
 
 [Languages]
 #ifdef UseChinese

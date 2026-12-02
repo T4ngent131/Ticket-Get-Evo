@@ -6,7 +6,6 @@ import threading
 import tkinter as tk
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import simpledialog
 from typing import Callable
 
 from core.config_loader import ShowConfig, sale_timezone
@@ -24,6 +23,7 @@ from core.show_store import (
     split_items,
 )
 from gui import theme as T
+from gui.dialogs import apply_window_icon, ask_text
 from gui.widgets import (
     ChipGroup,
     ModernEntry,
@@ -74,7 +74,7 @@ class ShowEditorDialog(tk.Toplevel):
         self.geometry("560x700")
         self.minsize(500, 560)
         self.transient(master)
-        _set_dialog_icon(self)
+        apply_window_icon(self)
 
         defaults = config_to_form_dict(initial_cfg)
         self._vars: dict[str, tk.Variable] = {}
@@ -365,7 +365,7 @@ class ShowEditorDialog(tk.Toplevel):
             self._qty_seg.select(q, notify=False)
 
     def _add_viewer_prompt(self) -> None:
-        name = simpledialog.askstring("添加常用观演人", "输入观演人姓名（与 App 实名一致）：", parent=self)
+        name = ask_text(self, "添加常用观演人", "输入观演人姓名（与 App 实名一致）：", ok_text="添加")
         if not name or not name.strip():
             return
         cleaned = name.strip()

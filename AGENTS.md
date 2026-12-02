@@ -59,3 +59,17 @@ cmd start、bash 后台、换 ASCII 目录……四五轮才想到打一个 `--c
 ## 六、收尾
 
 做完给三项：做了什么（含路径）、怎么验证、还有什么没做。不确定就说不确定。
+
+## 七、GUI 设计体系与禁止原生控件红线
+
+所有现有与后续新增的 `gui/` 界面与弹窗，必须统一使用自绘/封装的现代浅色控件体系：
+- 控件库（`gui/widgets.py`）：`Card`、`Pill`、`ToggleSwitch`、`SlimScrollbar`、`ModernEntry`、`ModernSelect`、`SegmentControl`、`ChipGroup`、`Badge`、`ActionBanner`。
+- 弹窗库（`gui/dialogs.py`）：`ask_text`、`ask_confirm`、`show_info`、`apply_window_icon`。
+- **禁止**在 `gui/` 中使用 `simpledialog`、`messagebox`、`tk.Checkbutton`、`tk.Radiobutton`、`tk.Button`、`tk.Scrollbar`、`tk.OptionMenu`、`tk.Spinbox`、`tk.Menu`，以及在 `gui/widgets.py` 之外直接实例化裸 `tk.Entry`（统一用 `ModernEntry`）。系统文件选择器 `filedialog` 允许用于选择本地文件。
+- 每个 `tk.Toplevel` 必须调用 `apply_window_icon(self)`。该红线由 `tests/test_gui.py` 的 AST 单元测试自动门禁校验。
+
+## 八、版本发布规范
+
+- 小改动与 UI 修复统一按 `0.0.x` 递增补丁号（如 `1.0.0 → 1.0.1 → 1.0.2`），同步更新 `core/version.py`、`pyproject.toml`、`tools/installer.iss`。
+- 每次发版使用 `tools/build_exe.py --installer` 重新构建安装包，并创建新的 GitHub Release Tag（不覆盖旧 Release，确保已安装客户端可触发在线静默升级）。
+- 每次完成代码改动并测试通过后，默认自动提交并推送至 `origin/main`（保持工作区干净）。

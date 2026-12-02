@@ -629,15 +629,19 @@ class ModernSelect(tk.Canvas):
         self._hover = False
         self._enabled = True
         self._height = height
+        self._popup: tk.Toplevel | None = None
         super().__init__(master, width=200, height=height, bg=master_bg, highlightthickness=0, bd=0, cursor="hand2")
-        self._menu = tk.Menu(self, tearoff=0, bg=T.CARD, fg=T.TEXT,
-                             activebackground=T.BG_ALT, activeforeground=T.TEXT,
-                             font=(T.FONT_FAMILY, T.SIZE_BODY), bd=1)
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<Enter>", lambda _e: self._set_hover(True))
         self.bind("<Leave>", lambda _e: self._set_hover(False))
         self.bind("<Button-1>", self._open_menu)
+        self.bind("<Destroy>", self._on_destroy)
         self.set_options(self._items, self.var.get())
+
+    def _on_destroy(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        self._close_menu()
 
     def _set_hover(self, state: bool) -> None:
         self._hover = state
@@ -646,32 +650,119 @@ class ModernSelect(tk.Canvas):
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
         self.configure(cursor="hand2" if enabled else "arrow")
+        if not enabled:
+            self._close_menu()
         self._draw()
 
     def set_options(self, options: list[str], selected: str | None = None) -> None:
         self._items = list(options)
-        self._menu.delete(0, "end")
-        for opt in self._items:
-            self._menu.add_command(label=opt, command=lambda v=opt: self._pick(v))
         if selected is not None:
             self.var.set(selected)
         self._draw()
 
     def _pick(self, value: str) -> None:
+        self._close_menu()
         self.var.set(value)
         self._draw()
         if callable(self._command):
             self._command(value)
 
+    def _close_menu(self) -> None:
+        popup = self._popup
+        self._popup = None
+        if popup is not None:
+            try:
+                popup.grab_release()
+            except Exception:
+                pass
+            try:
+                if popup.winfo_exists():
+                    popup.destroy()
+            except Exception:
+                pass
+            try:
+                top = self.winfo_toplevel()
+                if isinstance(top, tk.Toplevel) and top.winfo_exists():
+                    top.grab_set()
+            except Exception:
+                pass
+
     def _open_menu(self, _event=None) -> None:
+        if self._popup is not None:
+            self._close_menu()
+            return
         if not self._enabled or not self._items:
             return
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.configure(bg=T.BORDER_STRONG)
+        try:
+            popup.transient(self.winfo_toplevel())
+        except Exception:
+            pass
+        inner = tk.Frame(popup, bg=T.CARD, padx=4, pady=4)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        current = self.var.get()
+        for opt in self._items:
+            is_cur = opt == current
+            prefix = "✓ " if is_cur else "   "
+            row = tk.Label(
+                inner,
+                text=f"{prefix}{opt}",
+                bg=T.CARD,
+                fg=T.TEXT,
+                anchor="w",
+                padx=10,
+                pady=6,
+                cursor="hand2",
+                font=(T.FONT_FAMILY, T.SIZE_BODY, "bold" if is_cur else "normal"),
+            )
+            row.pack(fill="x")
+            row.bind("<Enter>", lambda _e, w=row: w.configure(bg=T.SURFACE_HOVER))
+            row.bind("<Leave>", lambda _e, w=row: w.configure(bg=T.CARD))
+            row.bind("<Button-1>", lambda _e, v=opt: self._pick(v))
+
+        popup.update_idletasks()
+        w = max(self.winfo_width(), popup.winfo_reqwidth(), 160)
+        h = popup.winfo_reqheight()
         x = self.winfo_rootx()
         y = self.winfo_rooty() + self.winfo_height() + 2
+        sw, sh = popup.winfo_screenwidth(), popup.winfo_screenheight()
+        if y + h > sh - 24:
+            y = max(8, self.winfo_rooty() - h - 2)
+        if x + w > sw - 8:
+            x = max(8, sw - w - 8)
+        popup.geometry(f"{w}x{h}+{x}+{y}")
+
+        def _on_outside_click(ev) -> None:
+            if self._popup is None:
+                return
+            px1 = popup.winfo_rootx()
+            py1 = popup.winfo_rooty()
+            px2 = px1 + popup.winfo_width()
+            py2 = py1 + popup.winfo_height()
+            if not (px1 <= ev.x_root <= px2 and py1 <= ev.y_root <= py2):
+                self._close_menu()
+
+        popup.bind("<Escape>", lambda _e: self._close_menu())
+        popup.bind("<FocusOut>", lambda _e: self.after(60, self._check_focus))
+        popup.bind("<Button-1>", _on_outside_click)
+        self._popup = popup
         try:
-            self._menu.tk_popup(x, y)
-        finally:
-            self._menu.grab_release()
+            popup.grab_set()
+            popup.focus_set()
+        except Exception:
+            pass
+
+    def _check_focus(self) -> None:
+        if self._popup is None:
+            return
+        try:
+            foc = self.focus_get()
+            if foc is None or foc.winfo_toplevel() is not self._popup:
+                self._close_menu()
+        except Exception:
+            self._close_menu()
 
     def _draw(self) -> None:
         self.delete("all")

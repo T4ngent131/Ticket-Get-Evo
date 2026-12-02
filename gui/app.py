@@ -15,7 +15,6 @@ import time
 import tkinter as tk
 from pathlib import Path
 import tkinter.ttk as ttk  # noqa: F401  (HistoryDialog 用 Treeview)
-from tkinter import filedialog, messagebox
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -27,6 +26,7 @@ from core.paths import resolve_resource, writable_root
 from core.show_store import ShowEntry, ShowStore
 from core.version import APP_VERSION
 from gui import theme as T
+from gui.dialogs import apply_window_icon, ask_confirm
 from gui.widgets import (
     ActionBanner,
     Badge,
@@ -382,10 +382,38 @@ class HistoryDialog(tk.Toplevel):
                  font=(T.FONT_FAMILY, T.SIZE_TINY)).pack(anchor="w")
 
         # 列表
-        wrap = tk.Frame(self, bg=T.BORDER)
+        wrap = tk.Frame(self, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
         wrap.pack(fill="both", expand=True, padx=T.PAD)
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "TicketGet.Treeview",
+            background=T.CARD,
+            fieldbackground=T.CARD,
+            foreground=T.TEXT,
+            rowheight=30,
+            borderwidth=0,
+            font=(T.FONT_FAMILY, T.SIZE_SMALL),
+        )
+        style.map(
+            "TicketGet.Treeview",
+            background=[("selected", T.BG_ALT)],
+            foreground=[("selected", T.TEXT)],
+        )
+        style.configure(
+            "TicketGet.Treeview.Heading",
+            background=T.CARD_MUTED,
+            foreground=T.TEXT_MUTED,
+            relief="flat",
+            borderwidth=0,
+            font=(T.FONT_FAMILY, T.SIZE_TINY, "bold"),
+        )
+        style.map("TicketGet.Treeview.Heading", background=[("active", T.SURFACE_HOVER)])
         columns = ("time", "show", "outcome", "lines")
-        self.tree = ttk.Treeview(wrap, columns=columns, show="headings", height=12)
+        self.tree = ttk.Treeview(wrap, columns=columns, show="headings", height=12, style="TicketGet.Treeview")
         headings = {
             "time": ("时间", 110),
             "show": ("演出", 200),
@@ -903,7 +931,13 @@ class MainWindow(tk.Tk):
         entry = self.current_entry
         if entry is None or entry.is_demo:
             return
-        if not messagebox.askyesno("确认删除", f"确定删除场次「{entry.display_name}」吗？"):
+        if not ask_confirm(
+            self,
+            "确认删除",
+            f"确定删除场次「{entry.display_name}」吗？",
+            ok_text="删除",
+            danger=True,
+        ):
             return
         self.store.delete_show(entry.path)
         self._reload_entries()
@@ -1197,7 +1231,13 @@ class MainWindow(tk.Tk):
 
     def _on_close(self) -> None:
         if self.state.running:
-            if not messagebox.askyesno("确认退出", "任务还在运行，退出会停止抢票。确定退出吗？"):
+            if not ask_confirm(
+                self,
+                "确认退出",
+                "任务还在运行，退出会停止抢票。确定退出吗？",
+                ok_text="停止并退出",
+                danger=True,
+            ):
                 return
             self.state.stop()
             if self.state.thread is not None:

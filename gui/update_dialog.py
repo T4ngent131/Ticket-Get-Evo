@@ -6,7 +6,7 @@ import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 from typing import Callable
 
 from core.updater import (
@@ -23,6 +23,7 @@ from core.updater import (
 from core.paths import resolve_resource
 from core.version import APP_VERSION
 from gui import theme as T
+from gui.dialogs import apply_window_icon, ask_confirm
 from gui.widgets import MeterBar, ModernEntry, Pill, SlimScrollbar, ToggleSwitch
 
 
@@ -279,7 +280,12 @@ class UpdateDialog(tk.Toplevel):
         if not picked:
             return
         path = Path(picked)
-        if not messagebox.askyesno("确认升级", f"将使用 {path.name} 静默覆盖升级并重启软件，已保存的场次配置会保留。继续吗？", parent=self):
+        if not ask_confirm(
+            self,
+            "确认升级",
+            f"将使用 {path.name} 静默覆盖升级并重启软件，已保存的场次配置会保留。继续吗？",
+            ok_text="立即升级",
+        ):
             return
         self._launch_and_exit(path)
 
