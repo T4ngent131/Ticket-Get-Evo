@@ -204,6 +204,17 @@ def run_session(
             result_log(logger, "PRECHECK_OK 自检通过")
             return EXIT_OK
 
+        if not mock:
+            def _warmup() -> None:
+                try:
+                    from core.ocr import warmup_ocr
+
+                    warmup_ocr()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_warmup, name="ocr-warmup", daemon=True).start()
+
         if cfg.human.launch_scrcpy and not mock:
             try_launch_scrcpy(logger)
 

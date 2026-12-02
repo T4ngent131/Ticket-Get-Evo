@@ -309,6 +309,8 @@ class Flow:
             for price in self.cfg.target.prices:
                 if self.driver.exists_text(price):
                     return State.SELECT_PRICE
+            if self.driver.exists_by_name("confirm_button") or self.driver.exists_by_name("session_option"):
+                return State.SELECT_SESSION
         return None
 
     # ------------------------------------------------------------ 选场次
@@ -330,6 +332,13 @@ class Flow:
                         return State.SELECT_PRICE
                     self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
                 else:
+                    # 大麦等自绘选票页 XML 中场次文字可能为空，若处于选票页直接尝试 click_text（触发 OCR 兜底）
+                    if self.driver.exists_by_name("session_option") or self.driver.exists_by_name("confirm_button"):
+                        result = self.driver.click_text(session, timeout_ms=100)
+                        if result.ok:
+                            self.logger.info("已选场次：%s", session)
+                            self._record(State.SELECT_SESSION, start, True, f"session={session}")
+                            return State.SELECT_PRICE
                     self.logger.warning("场次「%s」不存在或已置灰", session)
                 self._sleep(interval)
         self._record(State.SELECT_SESSION, start, False, "no_available_session")
@@ -351,12 +360,21 @@ class Flow:
                 for price in prices:
                     tried += 1
                     with _driver_frame(self.driver):
-                        if self.driver.has_marker("sold_out_markers"):
-                            self.logger.warning("票档「%s」售罄", price)
-                            continue
                         selectable = _exists_selectable(self.driver, price)
+                        in_sku_page = self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
+                        sold_out_page = (not selectable) and (not in_sku_page) and self.driver.has_marker("sold_out_markers")
+                    if sold_out_page:
+                        self.logger.warning("票档「%s」售罄", price)
+                        continue
                     if selectable:
                         result = self.driver.click_text(price, timeout_ms=500)
+                        if result.ok:
+                            self.logger.info("已选票档：%s", price)
+                            self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                            return self._after_price_selected()
+                        self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
+                    elif in_sku_page:
+                        result = self.driver.click_text(price, timeout_ms=100)
                         if result.ok:
                             self.logger.info("已选票档：%s", price)
                             self._record(State.SELECT_PRICE, start, True, f"price={price}")

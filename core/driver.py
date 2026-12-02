@@ -211,7 +211,13 @@ class Driver:
         except Exception:
             return False
 
-    def _ocr_click_candidates(self, texts: list[str], *, exact: bool) -> tuple[bool, str]:
+    def _ocr_click_candidates(
+        self,
+        texts: list[str],
+        *,
+        exact: bool,
+        region_bottom_ratio: float | None = None,
+    ) -> tuple[bool, str]:
         """XML 找不到控件时的 OCR 坐标点击兜底（正常命中 XML 时零开销）。"""
         if not self._enable_ocr_fallback or not texts:
             return False, ""
@@ -226,7 +232,10 @@ class Driver:
                 from core.ocr import find_text_center
 
                 finder = find_text_center
-            hit = finder(img, texts, exact=exact)
+            try:
+                hit = finder(img, texts, exact=exact, region_bottom_ratio=region_bottom_ratio)
+            except TypeError:
+                hit = finder(img, texts, exact=exact)
             if not hit:
                 return False, ""
             cx, cy, matched = hit
@@ -262,7 +271,10 @@ class Driver:
         obj, matched = self._find(attempts, timeout_ms)
         if obj is None:
             selector = self.selectors.get(name)
-            ok, ocr_detail = self._ocr_click_candidates(list(selector.texts), exact=False)
+            bottom_ratio = 0.22 if name in ("buy_button", "confirm_button", "submit_order_button") else None
+            ok, ocr_detail = self._ocr_click_candidates(
+                list(selector.texts), exact=False, region_bottom_ratio=bottom_ratio
+            )
             if ok:
                 return StepResult(True, self._elapsed(start), ocr_detail)
             return StepResult(False, self._elapsed(start), "not_found")

@@ -5,7 +5,7 @@
 # 回填完一页后在这里记一行： # verified: 2026-xx-xx 详情页 @机型/安卓版本
 # verified: 2026-12-02 详情页+选票页+确认购买页 @V1914A/cn.damai
 buy_button:            # 详情页「立即购票/立即预订/特惠购票」按钮，开售前可能是「开售提醒」
-  resource_id: ""      # 底部容器为 cn.damai:id/trade_project_detail_purchase_status_bar_container_fl（内含自绘文字，走 text + OCR 兜底）
+  resource_id: "cn.damai:id/trade_project_detail_purchase_status_bar_container_fl"
   texts: ["立即购票", "特惠购票", "立即预订", "立即购买", "选座购票"]
 session_option:        # 场次项是动态文字，不在此写 text，走 click_text(session) + OCR 兜底
   resource_id: "cn.damai:id/ll_perform_item"
