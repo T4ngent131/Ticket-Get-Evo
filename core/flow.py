@@ -309,7 +309,11 @@ class Flow:
             for price in self.cfg.target.prices:
                 if self.driver.exists_text(price):
                     return State.SELECT_PRICE
-            if self.driver.exists_by_name("confirm_button") or self.driver.exists_by_name("session_option"):
+            if (
+                self.driver.exists_by_name("confirm_button")
+                or self.driver.exists_by_name("session_option")
+                or self.driver.page_contains_any(["票档", "场次", "价格明细"])
+            ):
                 return State.SELECT_SESSION
         return None
 

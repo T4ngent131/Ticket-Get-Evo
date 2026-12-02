@@ -46,8 +46,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 Source: "{#SourceDistDir}\TicketBot.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDistDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDistDir}\adb\*"; DestDir: "{app}\adb"; Flags: ignoreversion recursesubdirs createallsubdirs
-; 控件定位表：仅在不存在时写入，升级覆盖时保留用户本地修改
-Source: "..\selectors\*"; DestDir: "{app}\selectors"; Flags: ignoreversion recursesubdirs createallsubdirs onlyifdoesntexist
+; 控件定位表：随版本同步更新内置定位表
+Source: "..\selectors\*"; DestDir: "{app}\selectors"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\Ticket-Get"; Filename: "{app}\TicketBot.exe"
