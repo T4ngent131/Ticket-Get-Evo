@@ -1,0 +1,34 @@
+# 秀动 selectors 骨架
+# status: skeleton（仅骨架，控件未回填，不能实抢）
+# 回填方法：真机停在该平台对应页面 → python tools/dump_ui.py → 回填 resource_id / texts，见 README「抓控件并回填 selectors」
+buy_button:
+  resource_id: ""      # TODO: 待真机抓取，当前留空（点击返回 not_found，不抛异常）
+  texts: []
+session_option:
+  resource_id: ""      # TODO: 待真机抓取
+price_option:
+  resource_id: ""      # TODO: 待真机抓取
+quantity_plus:
+  resource_id: ""      # TODO: 待真机抓取
+confirm_button:
+  resource_id: ""      # TODO: 待真机抓取
+  texts: []
+viewer_checkbox:
+  resource_id: ""      # TODO: 待真机抓取
+viewer_section_markers:
+  texts: []
+submit_order_button:
+  resource_id: ""      # TODO: 待真机抓取
+  texts: []
+payment_page_markers:
+  texts: []
+slider_markers:
+  texts: []
+seat_page_markers:
+  texts: []
+risk_markers:
+  texts: []
+sold_out_markers:
+  texts: []
+not_started_markers:
+  texts: []

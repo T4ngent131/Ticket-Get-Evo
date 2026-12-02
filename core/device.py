@@ -1,0 +1,159 @@
+"""设备层：唯一允许直接接触 uiautomator2 连接对象的地方之一（另一个是 Driver）。
+
+职责：连接真机、检查 App 是否安装、保持唤醒、读取当前页文本、截图。
+不包含任何业务判断，也不认识 selectors。
+"""
+
+from __future__ import annotations
+
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from core.errors import DeviceError
+
+
+class Device:
+    """一台通过 USB 连接的安卓真机。"""
+
+    def __init__(self, serial: str = "") -> None:
+        self.serial = (serial or "").strip()
+        self._d = None
+
+    # ------------------------------------------------------------------ 连接
+    def connect(self) -> None:
+        """连接设备。
+
+        异常:
+            DeviceError: uiautomator2 导入失败或连接失败，信息里带排查提示。
+        """
+        try:
+            import uiautomator2 as u2  # 延迟导入：无真机环境也能跑单测/配置检查
+        except Exception as exc:  # pragma: no cover - 依赖缺失时才会走到
+            raise DeviceError(
+                f"无法导入 uiautomator2（{exc}）；请先 python -m pip install -r requirements.txt"
+            ) from exc
+        try:
+            self._d = u2.connect(self.serial) if self.serial else u2.connect()
+        except Exception as exc:
+            raise DeviceError(
+                "连接安卓设备失败：请检查 USB 线是否插好、手机是否开启开发者选项与 USB 调试、"
+                "是否在手机上点了「允许 USB 调试」，然后运行 adb devices 确认能看到设备"
+                f"（原始错误：{exc}）"
+            ) from exc
+        if self._d is None:
+            raise DeviceError("连接安卓设备失败：uiautomator2 返回空设备对象，请运行 adb devices 排查")
+        try:  # 收紧默认等待，避免任何调用默认等 20 秒
+            self._d.wait_timeout = 0.5
+        except Exception:
+            pass
+
+    def is_connected(self) -> bool:
+        """快速判断设备是否仍然在线，不抛异常。"""
+        if self._d is None:
+            return False
+        try:
+            info = self._d.info
+            return bool(info)
+        except Exception:
+            return False
+
+    @property
+    def raw(self):
+        """返回 uiautomator2 的 Device 对象，仅供 Driver 内部使用。"""
+        if self._d is None:
+            raise DeviceError("设备尚未连接，请先调用 connect()")
+        return self._d
+
+    # ------------------------------------------------------------------ App
+    def is_app_installed(self, package: str) -> bool:
+        """判断包是否已安装；包名为空时返回 False（注册表未确认的骨架平台）。"""
+        if not package:
+            return False
+        try:
+            packages = self.raw.app_list()
+        except Exception as exc:
+            raise DeviceError(f"读取已安装应用列表失败（{exc}）；请运行 adb devices 确认连接") from exc
+        return package in set(packages or [])
+
+    def start_app(self, package: str) -> None:
+        """启动 App（只在 precheck 阶段使用，首开链路中禁止重启 App）。"""
+        if not package:
+            raise DeviceError("平台包名为空（注册表尚未真机确认），无法启动 App")
+        try:
+            self.raw.app_start(package, wait=True)
+        except Exception as exc:
+            raise DeviceError(f"启动 App 失败（{package}）：{exc}") from exc
+
+    def keep_awake(self) -> bool:
+        """尽量让手机保持常亮；做不到返回 False，由调用方降级为 WARN。"""
+        ok = True
+        try:
+            self.raw.screen_on()
+        except Exception:
+            ok = False
+        try:
+            self.raw.shell("svc power stayon true")
+        except Exception:
+            ok = False
+        return ok
+
+    # ------------------------------------------------------------------ 读取
+    def current_texts(self) -> list[str]:
+        """返回当前页所有可见文本（text 与 content-desc 属性）。"""
+        try:
+            hierarchy = self.raw.dump_hierarchy()
+        except Exception as exc:
+            raise DeviceError(f"读取当前页控件树失败（{exc}）；设备可能已断开") from exc
+        try:
+            root = ET.fromstring(hierarchy)
+        except ET.ParseError as exc:
+            raise DeviceError(f"当前页控件树不是合法 XML：{exc}") from exc
+        texts: list[str] = []
+        for node in root.iter():
+            for attr in ("text", "content-desc"):
+                value = (node.get(attr) or "").strip()
+                if value:
+                    texts.append(value)
+        return texts
+
+    def page_keyword_present(self, keyword: str) -> bool:
+        """当前页是否出现指定关键字（精确包含，大小写敏感由调用方决定）。"""
+        if not keyword:
+            return False
+        return any(keyword in text for text in self.current_texts())
+
+    def screenshot(self, path: Path | str) -> Path:
+        """截图保存到指定路径，返回实际路径。"""
+        target = Path(path)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self.raw.screenshot(str(target))
+        except Exception as exc:
+            raise DeviceError(f"截图失败（{target}）：{exc}") from exc
+        if not target.exists():
+            raise DeviceError(f"截图失败：文件未生成 {target}")
+        return target
+
+    def press_back(self) -> None:
+        """按一次返回键。"""
+        try:
+            self.raw.press("back")
+        except Exception as exc:
+            raise DeviceError(f"按返回键失败（{exc}）") from exc
+
+    def pull_to_refresh(self) -> bool:
+        """在当前页下拉刷新，失败返回 False。"""
+        try:
+            self.raw.swipe_ext("down", scale=0.6)
+            return True
+        except Exception:
+            try:
+                self.raw.swipe(0.5, 0.3, 0.5, 0.75)
+                return True
+            except Exception:
+                return False
+
+    def sleep(self, seconds: float) -> None:
+        """在设备对象上睡一小会儿（便于测试替换）。"""
+        time.sleep(seconds)

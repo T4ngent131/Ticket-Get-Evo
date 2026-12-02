@@ -1,0 +1,414 @@
+"""驱动层：把 selectors 里的逻辑名翻译成真机上的原子操作（点按/判断/取文本）。
+
+定位策略固定为：resource_id（非空时）→ text 精确 → xpath。
+本文件与 core/device.py 是仅有的两个允许接触 uiautomator2 的地方。
+"""
+
+from __future__ import annotations
+
+import time
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from core.device import Device
+from core.errors import ConfigError
+from core.selectors import Selectors
+
+CLICK_TIMEOUT_MS = 500
+POLL_MS = 30
+
+
+@dataclass
+class StepResult:
+    """单个原子操作的执行结果。"""
+
+    ok: bool
+    elapsed_ms: int
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class UiNode:
+    """控件树里的单个节点摘要。"""
+
+    text: str
+    content_desc: str
+    resource_id: str
+    enabled: bool
+    clickable: bool
+    checked: str
+    bounds: str
+
+
+@dataclass(frozen=True)
+class PageSnapshot:
+    """单帧控件树快照，用于在同一轮检测中避免重复 RPC。"""
+
+    nodes: tuple[UiNode, ...]
+    texts: frozenset[str]
+    enabled_texts: frozenset[str]
+    resource_ids: frozenset[str]
+    captured_at: float
+
+
+def _parse_hierarchy(xml: str, captured_at: float) -> PageSnapshot | None:
+    """把 dump_hierarchy() XML 解析成 PageSnapshot；空树或非法 XML 返回 None。"""
+    if not xml:
+        return None
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
+    nodes: list[UiNode] = []
+    texts: set[str] = set()
+    enabled_texts: set[str] = set()
+    resource_ids: set[str] = set()
+    for elem in root.iter("node"):
+        text = (elem.get("text") or "").strip()
+        desc = (elem.get("content-desc") or "").strip()
+        rid = (elem.get("resource-id") or "").strip()
+        enabled = (elem.get("enabled") or "").lower() != "false"
+        clickable = (elem.get("clickable") or "").lower() == "true"
+        checked = (elem.get("checked") or "").lower()
+        bounds = elem.get("bounds") or ""
+        nodes.append(UiNode(text, desc, rid, enabled, clickable, checked, bounds))
+        if text:
+            texts.add(text)
+            if enabled:
+                enabled_texts.add(text)
+        if desc:
+            texts.add(desc)
+            if enabled:
+                enabled_texts.add(desc)
+        if rid:
+            resource_ids.add(rid)
+    if not nodes:
+        return None
+    return PageSnapshot(
+        nodes=tuple(nodes),
+        texts=frozenset(texts),
+        enabled_texts=frozenset(enabled_texts),
+        resource_ids=frozenset(resource_ids),
+        captured_at=captured_at,
+    )
+
+
+class Driver:
+    """按逻辑名操作当前真机页面。"""
+
+    QUICK_WAIT_MS = 120
+
+    def __init__(self, device: Device, selectors: Selectors, logger) -> None:
+        self.device = device
+        self.selectors = selectors
+        self.logger = logger
+        self._sleep: Callable[[float], None] = time.sleep
+        self._monotonic: Callable[[], float] = time.monotonic
+        self._frame_depth = 0
+        self._frame_snapshot: PageSnapshot | None = None
+        self._frame_tried = False
+
+    # ------------------------------------------------------------ 单帧快照
+    @contextmanager
+    def frame(self) -> Iterator[None]:
+        """在同一轮检测内缓存一次 dump_hierarchy()，把 20+ 次 RPC 压成 1 次。"""
+        self._frame_depth += 1
+        if self._frame_depth == 1:
+            self._frame_snapshot = None
+            self._frame_tried = False
+        try:
+            yield
+        finally:
+            self._frame_depth = max(0, self._frame_depth - 1)
+            if self._frame_depth == 0:
+                self._frame_snapshot = None
+                self._frame_tried = False
+
+    def invalidate_frame(self) -> None:
+        """页面发生操作后立即失效快照，避免读到脏状态。"""
+        self._frame_snapshot = None
+        self._frame_tried = False
+
+    def _dump_hierarchy_fast(self) -> str | None:
+        try:
+            return self.d.dump_hierarchy(compressed=True)
+        except TypeError:
+            try:
+                return self.d.dump_hierarchy()
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    def _get_frame_snapshot(self) -> PageSnapshot | None:
+        if self._frame_depth <= 0:
+            return None
+        if not self._frame_tried:
+            self._frame_tried = True
+            xml = self._dump_hierarchy_fast()
+            if xml:
+                self._frame_snapshot = _parse_hierarchy(xml, self._monotonic())
+        return self._frame_snapshot
+
+    # ------------------------------------------------------------ 底层工具
+    @property
+    def d(self):
+        return self.device.raw
+
+    def _exists(self, obj: Any) -> bool:
+        """uiautomator2 不同版本 exists 有属性/方法两种形态，这里统一。"""
+        try:
+            value = getattr(obj, "exists", False)
+            if callable(value):
+                return bool(value())
+            return bool(value)
+        except Exception:
+            return False
+
+    def _attempts(self, name: str) -> list[dict[str, str]]:
+        selector = self.selectors.get(name)
+        attempts: list[dict[str, str]] = []
+        if selector.resource_id:
+            attempts.append({"resourceId": selector.resource_id})
+        for text in selector.texts:
+            attempts.append({"text": text})
+        if selector.xpath:
+            attempts.append({"xpath": selector.xpath})
+        return attempts
+
+    def _find(self, attempts: list[dict[str, str]], timeout_ms: int) -> tuple[Any | None, str]:
+        """在给定策略列表里按顺序轮询，返回 (控件, 命中的策略描述)。"""
+        deadline = self._monotonic() + max(0, timeout_ms) / 1000.0
+        while True:
+            for kwargs in attempts:
+                try:
+                    obj = self.d(**kwargs)
+                    if self._exists(obj):
+                        return obj, str(kwargs)
+                except Exception:
+                    continue
+            if self._monotonic() >= deadline:
+                return None, ""
+            self._sleep(POLL_MS / 1000.0)
+
+    def _click_obj(self, obj: Any) -> bool:
+        try:
+            obj.click()
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _elapsed(start: float) -> int:
+        return int((time.perf_counter() - start) * 1000)
+
+    # ------------------------------------------------------------ 对外接口
+    def click_by_name(self, name: str, timeout_ms: int = CLICK_TIMEOUT_MS) -> StepResult:
+        """点击 selectors 里的一个逻辑控件。
+
+        参数:
+            name: 逻辑名（如 buy_button）。
+            timeout_ms: 最长等待毫秒，默认 500ms。
+        返回:
+            StepResult；找不到控件时 ok=False、detail="not_found"。
+        异常:
+            ConfigError: selectors 里没有这个逻辑名。
+        """
+        start = time.perf_counter()
+        attempts = self._attempts(name)
+        if not attempts:
+            return StepResult(False, self._elapsed(start), "empty_selector")
+        obj, matched = self._find(attempts, timeout_ms)
+        if obj is None:
+            return StepResult(False, self._elapsed(start), "not_found")
+        if not self._click_obj(obj):
+            return StepResult(False, self._elapsed(start), "click_failed")
+        self.invalidate_frame()
+        return StepResult(True, self._elapsed(start), matched)
+
+    def click_text(self, text: str, timeout_ms: int = CLICK_TIMEOUT_MS) -> StepResult:
+        """按精确文字点击动态元素（场次/票档/观演人）。
+
+        只做精确匹配：没有精确命中就返回 not_found，绝不点模糊匹配项。
+        """
+        start = time.perf_counter()
+        if not text:
+            return StepResult(False, self._elapsed(start), "empty_text")
+        attempts = [{"text": text}, {"textMatches": _exact_regex(text)}]
+        obj, matched = self._find(attempts, timeout_ms)
+        if obj is None:
+            return StepResult(False, self._elapsed(start), "not_found")
+        if not self._click_obj(obj):
+            return StepResult(False, self._elapsed(start), "click_failed")
+        self.invalidate_frame()
+        return StepResult(True, self._elapsed(start), matched)
+
+    def exists_by_name(self, name: str) -> bool:
+        """无等待判断逻辑控件是否存在。"""
+        snap = self._get_frame_snapshot()
+        if snap is not None:
+            selector = self.selectors.get(name)
+            if selector.resource_id and selector.resource_id in snap.resource_ids:
+                return True
+            if any(text in snap.texts for text in selector.texts):
+                return True
+            if not selector.xpath:
+                return False
+            try:
+                return self._exists(self.d(xpath=selector.xpath))
+            except Exception:
+                return False
+        for kwargs in self._attempts(name):
+            try:
+                if self._exists(self.d(**kwargs)):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def exists_text(self, text: str, *, require_enabled: bool = False) -> bool:
+        """无等待判断精确文字是否存在。"""
+        if not text:
+            return False
+        snap = self._get_frame_snapshot()
+        if snap is not None:
+            pool = snap.enabled_texts if require_enabled else snap.texts
+            return text in pool
+        try:
+            return self._exists(self.d(text=text))
+        except Exception:
+            return False
+
+    def page_contains_any(self, keywords: list[str]) -> str | None:
+        """当前页是否含任一关键词，命中返回该关键词，否则 None。"""
+        snap = self._get_frame_snapshot()
+        if snap is not None:
+            for keyword in keywords:
+                if keyword and keyword in snap.texts:
+                    return keyword
+            return None
+        for keyword in keywords:
+            if keyword and self.exists_text(keyword):
+                return keyword
+        return None
+
+    def current_texts(self) -> list[str]:
+        """当前页全部可见文本（委托 Device）。"""
+        snap = self._get_frame_snapshot()
+        if snap is not None:
+            out: list[str] = []
+            for node in snap.nodes:
+                if node.text:
+                    out.append(node.text)
+                if node.content_desc:
+                    out.append(node.content_desc)
+            return out
+        return self.device.current_texts()
+
+    # ------------------------------------------------------------ 标记集合
+    def marker_texts(self, name: str) -> list[str]:
+        """取标记类控件（payment_page_markers 等）的文字列表，缺失时返回空列表。"""
+        if name not in self.selectors:
+            return []
+        return self.selectors.texts(name)
+
+    def has_marker(self, name: str) -> bool:
+        """当前页是否出现某个标记集合里的任一文字。"""
+        return self.page_contains_any(self.marker_texts(name)) is not None
+
+    def detect_markers(self, names: list[str]) -> str | None:
+        """按给定顺序检测多个标记集合，返回第一个命中的集合名。"""
+        for name in names:
+            if self.has_marker(name):
+                return name
+        return None
+
+    def marker_hit(self, name: str) -> str | None:
+        """返回命中的具体标记文字（日志用）。"""
+        return self.page_contains_any(self.marker_texts(name))
+
+    # ------------------------------------------------------------ 观演人
+    def selected_viewer_count(self) -> int | None:
+        """读取观演人页已勾选数量，读不到返回 None（Flow 必须转人工，不许盲提交）。
+
+        实现方式 [待真机抓取]：优先按 selectors 的 viewer_checkbox.resource_id 限定范围，
+        统计 checked="true" 的节点；抓不到可靠数据时返回 None。
+        """
+        scope_id = ""
+        if "viewer_checkbox" in self.selectors:
+            scope_id = self.selectors.get("viewer_checkbox").resource_id
+
+        snap = self._get_frame_snapshot()
+        if snap is not None:
+            checked = 0
+            checked_any = False
+            for node in snap.nodes:
+                if node.checked not in ("true", "false"):
+                    continue
+                if scope_id and node.resource_id != scope_id:
+                    continue
+                checked_any = True
+                if node.checked == "true":
+                    checked += 1
+            return checked if checked_any else None
+
+        try:
+            hierarchy = self.d.dump_hierarchy()
+        except Exception:
+            return None
+        try:
+            root = ET.fromstring(hierarchy)
+        except ET.ParseError:
+            return None
+        checked = 0
+        checked_any = False
+        for node in root.iter():
+            is_checked = (node.get("checked") or "").lower()
+            if is_checked not in ("true", "false"):
+                continue
+            if scope_id:
+                resource_id = node.get("resource-id") or ""
+                if resource_id != scope_id:
+                    continue
+            checked_any = True
+            if is_checked == "true":
+                checked += 1
+        if not checked_any:
+            return None
+        return checked
+
+    # ------------------------------------------------------------ 其它
+    def screenshot(self, tag: str = "shot") -> Path | None:
+        """按日志前缀截图，失败只记录 WARN 并返回 None。"""
+        try:
+            path = self.logger.screenshot_path(tag)
+            return self.device.screenshot(path)
+        except Exception as exc:
+            self.logger.warning("截图失败（%s）：%s", tag, exc)
+            return None
+
+    def press_back(self) -> None:
+        self.device.press_back()
+        self.invalidate_frame()
+
+    def refresh_page(self, mode: str = "pull") -> bool:
+        """刷新当前页面（用于捡漏等场景），并失效帧快照。"""
+        if mode == "none":
+            return False
+        if mode == "pull":
+            fn = getattr(self.device, "pull_to_refresh", None)
+            if callable(fn):
+                ok = bool(fn())
+                self.invalidate_frame()
+                return ok
+        return False
+
+
+def _exact_regex(text: str) -> str:
+    """把文字转成完全匹配的正则（用于 textMatches 兜底）。"""
+    import re
+
+    return "^" + re.escape(text) + "$"

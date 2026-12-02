@@ -1,0 +1,37 @@
+# 大麦 App 控件定位表：全部控件定位只写在本文件，业务代码里禁止出现写死的 resourceId / xpath / 控件文字。
+# 定位策略：Driver 按 resource_id（非空时）→ text 精确 → xpath 的顺序尝试。
+# 场次/票档/观演人等动态文字不写在这里，走 Driver.click_text(文字)。
+# 抓取方法见 README「抓控件并回填 selectors」：真机停在目标页 → python tools/dump_ui.py → 回填 resource_id → 删掉 TODO。
+# 回填完一页后在这里记一行： # verified: 2026-xx-xx 详情页 @机型/安卓版本
+buy_button:            # 详情页「立即购票/立即预订」按钮，开售前可能是「开售提醒」
+  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
+  texts: ["立即购票", "立即预订", "立即购买"]
+session_option:        # 场次项是动态文字，不在此写 text，走 click_text(session)
+  resource_id: ""      # TODO: 待真机抓取 resourceId（场次列表项容器），当前用 text 匹配
+price_option:          # 票档项同上，走 click_text(price)
+  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
+quantity_plus:         # 数量 + 按钮（quantity=1 时可跳过）
+  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
+  texts: ["+", "＋", "增加"]
+confirm_button:        # 选票页「确定/提交」按钮
+  resource_id: ""
+  texts: ["确定", "提交", "确认"]
+viewer_checkbox:       # 观演人勾选，走 click_text(姓名) 点其行/勾选框
+  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
+viewer_section_markers:  # 出现任一 = 当前页存在观演人选择区（simple 平台用来判断是否跳过观演人步骤）
+  texts: ["选择观演人", "观演人", "实名观演人", "添加观演人"]
+submit_order_button:   # 订单页「提交订单/立即支付」上一步的提交按钮（不是付款按钮）
+  resource_id: ""
+  texts: ["提交订单", "确认订单"]
+payment_page_markers:  # 出现任一 = 已到付款页 = 成功，脚本立即停
+  texts: ["立即支付", "确认付款", "支付剩余时间"]
+slider_markers:        # 出现任一 = 滑块/验证，转人工
+  texts: ["滑块", "请拖动", "安全验证", "验证码"]
+seat_page_markers:     # 出现任一 = 选座页，转人工（seat.mode=manual 或 no_seat 时意外进入也转）
+  texts: ["选座", "请选择座位"]
+risk_markers:          # 安全红线用，出现累计计数
+  texts: ["F-10012", "下单人数过多", "访问被拒绝", "请稍后再试"]
+sold_out_markers:
+  texts: ["售罄", "缺货登记", "暂时无票"]
+not_started_markers:
+  texts: ["开售提醒", "未开售", "即将开售"]

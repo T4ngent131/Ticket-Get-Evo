@@ -1,0 +1,45 @@
+# 平台注册表：config 里的 platform 字段只许填这里的 key。
+# package 为空字符串 = 尚未真机确认，precheck 时跳过装机检查并打 WARN，不许猜包名填入。
+# flow_profile 决定 Flow 走哪种流程变体（standard / simple / seat_first），只许用已定义的值。
+# status: ready=已实测 / skeleton=仅骨架 / planned=未建文件
+#
+# 本期只在注册表注释中提及、不建 selectors 文件的平台：
+#   摩天轮（二级分销为主）、永乐票务、聚橙、有票（场次少）、B站会员购（入口在 B站 App 内，含抽选/排队机制，流程模型不同，后续单独立项）、
+#   海外平台 YES24 / Melon / Interpark / ThaiTicketMajor（网页插件形态，不走真机框架，明确排除）。
+platforms:
+  damai:
+    display_name: "大麦"
+    package: "cn.damai"        # 待真机最终确认，precheck 会验证
+    selectors_file: "damai.yaml"
+    flow_profile: "standard"   # 场次→票档→数量→观演人→提交
+    status: "ready"
+  taopiaopiao:
+    display_name: "淘票票"
+    package: ""                # TODO: 待真机抓取
+    selectors_file: "taopiaopiao.yaml"
+    flow_profile: "standard"   # 与大麦同属阿里系，流程最接近，优先适配
+    status: "skeleton"
+  maoyan:
+    display_name: "猫眼"
+    package: ""                # TODO: 待真机抓取
+    selectors_file: "maoyan.yaml"
+    flow_profile: "seat_first" # 多数演出必经选座
+    status: "skeleton"
+  showstart:
+    display_name: "秀动"
+    package: ""                # TODO: 待真机抓取
+    selectors_file: "showstart.yaml"
+    flow_profile: "simple"     # 常无选座、观演人弱校验，链路最短，适合练手/dry-run 首选平台
+    status: "skeleton"
+  piaoxingqiu:
+    display_name: "票星球"
+    package: ""                # TODO: 待真机抓取
+    selectors_file: "piaoxingqiu.yaml"
+    flow_profile: "standard"
+    status: "skeleton"
+  binwandao:
+    display_name: "缤玩岛"
+    package: ""                # TODO: 待真机抓取
+    selectors_file: "binwandao.yaml"
+    flow_profile: "standard"   # 改版最频繁，适配排最后
+    status: "skeleton"

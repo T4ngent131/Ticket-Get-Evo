@@ -1,0 +1,326 @@
+"""GUI 层测试：渲染逻辑、格式、卡片的可计算逻辑（不打开真实窗口）。
+
+窗口类需要显示环境，所以在无头环境下只测不依赖 Tk 根窗口的部分，
+Tk 相关用例用 skipUnless 保护。
+"""
+
+from __future__ import annotations
+
+import os
+import unittest
+from pathlib import Path
+
+from gui import theme as T
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _can_open_tk() -> bool:
+    """判断当前环境能否创建 Tk 窗口。"""
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.destroy()
+        return True
+    except Exception:
+        return False
+
+
+HAS_TK = _can_open_tk()
+
+
+class ThemeTest(unittest.TestCase):
+    """设计令牌完整性。"""
+
+    def test_all_states_have_labels(self) -> None:
+        for state in T.STATE_ORDER:
+            self.assertIn(state, T.STATE_LABEL)
+            self.assertIn(state, T.STATE_SHORT)
+            self.assertIn(state, T.STEP_SHORT)
+
+    def test_level_colors_cover_log_levels(self) -> None:
+        for level in ("DEBUG", "INFO", "WARNING", "ERROR", "RESULT"):
+            self.assertIn(level, T.LEVEL_COLORS)
+
+    def test_takeover_text_has_all_reasons(self) -> None:
+        for reason in ("slider", "seat", "payment", "viewer_confirm"):
+            self.assertIn(reason, T.TAKEOVER_TEXT)
+
+    def test_palette_is_neutral_with_single_accent(self) -> None:
+        self.assertEqual(T.CARD, "#FFFFFF")
+        self.assertEqual(T.ACCENT, "#0A0A0A")
+        # 背景应接近白而不是深色
+        self.assertGreater(int(T.BG[1:3], 16), 200)
+
+
+@unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")
+class WidgetTest(unittest.TestCase):
+    """自绘控件的行为。"""
+
+    def setUp(self) -> None:
+        import tkinter as tk
+
+        self.root = tk.Tk()
+        self.root.geometry("400x300")
+        self.root.update_idletasks()
+
+    def tearDown(self) -> None:
+        self.root.destroy()
+
+    def test_card_syncs_height_to_content(self) -> None:
+        from gui.widgets import Card
+        import tkinter as tk
+
+        card = Card(self.root, title="测试")
+        card.pack(fill="x")
+        for _ in range(5):
+            tk.Label(card.body, text="内容行").pack()
+        self.root.update_idletasks()
+        self.root.update()
+        card._sync_height()
+        self.assertGreaterEqual(int(card._canvas["height"]), 5 * 18)
+
+    def test_pill_disable_changes_state(self) -> None:
+        from gui.widgets import Pill
+
+        clicked: list[int] = []
+        pill = Pill(self.root, "按钮", lambda: clicked.append(1))
+        pill.pack()
+        self.root.update()
+        pill.set_enabled(False)
+        self.assertFalse(pill._enabled)
+        pill.set_enabled(True)
+        pill._on_click()
+        self.assertEqual(clicked, [1])
+
+    def test_timeline_accepts_every_state(self) -> None:
+        from gui.widgets import Timeline
+
+        timeline = Timeline(self.root)
+        timeline.pack(fill="x")
+        self.root.update()
+        for state in T.STATE_ORDER + ["IDLE", "LEAK"]:
+            timeline.set_state(state)
+        self.root.update()
+
+    def test_logview_replay_freezes_live_updates(self) -> None:
+        """回放历史时必须冻结实时推送，否则历史内容会被瞬间覆盖。"""
+        from gui.widgets import Card
+        from gui.app import LogView
+
+        view = LogView(self.root)
+        view.pack(fill="both", expand=True)
+        self.root.update()
+
+        backlog = [("INFO", "历史第一行"), ("RESULT", "历史第二行")]
+        view.replay("测试 · 12-01 18:47", backlog)
+        self.assertTrue(view.replaying)
+        self.assertIn("回放", view._title.cget("text"))
+
+        # 回放期间推送实时日志应被忽略
+        view.render([type("L", (), {"ts": "00:00:00", "level": "INFO", "message": "实时新行"})()])
+        self.root.update()
+        content = view.text.get("1.0", "end")
+        self.assertIn("历史第一行", content)
+        self.assertNotIn("实时新行", content)
+
+        view._back_to_live()
+        self.assertFalse(view.replaying)
+        self.assertEqual(view._title.cget("text"), "运行日志")
+
+    def test_logview_history_button_has_handler(self) -> None:
+        """「历史」按钮必须挂上回调，否则点了没反应。"""
+        from gui.app import LogView
+
+        called: list[int] = []
+        view = LogView(self.root)
+        view.set_history_handler(lambda: called.append(1))
+        view.pack()
+        self.root.update()
+        view._open_history_slot()
+        self.assertEqual(called, [1])
+
+    def test_badge_and_meter(self) -> None:
+        from gui.widgets import Badge, MeterBar
+
+        badge = Badge(self.root, "演示模式")
+        badge.pack()
+        meter = MeterBar(self.root)
+        meter.pack(fill="x")
+        self.root.update()
+        badge.set("运行中", fg=T.OK, bg=T.OK_BG)
+        meter.set(0.66, T.WARN)
+        self.root.update()
+
+    def test_logview_incremental_render_appends_only_new_lines(self) -> None:
+        from gui.app import LogView
+        from tui.state import LogLine
+
+        view = LogView(self.root)
+        view.pack(fill="both", expand=True)
+        self.root.update()
+
+        lines = [
+            LogLine(ts="00:00:01", level="INFO", module="flow", message="第一行", seq=1),
+            LogLine(ts="00:00:02", level="INFO", module="flow", message="第二行", seq=2),
+        ]
+        view.render(lines)
+        self.assertEqual(view._last_seq, 2)
+        self.assertEqual(view._line_count, 2)
+
+        # 追加第 3 行时不应全量清空重写
+        lines.append(LogLine(ts="00:00:03", level="RESULT", module="flow", message="第三行", seq=3))
+        view.render(lines)
+        self.assertEqual(view._last_seq, 3)
+        self.assertEqual(view._line_count, 3)
+        content = view.text.get("1.0", "end")
+        self.assertIn("第一行", content)
+        self.assertIn("第三行", content)
+
+    def test_modern_select_and_segment_control(self) -> None:
+        from gui.widgets import ModernSelect, SegmentControl
+        import tkinter as tk
+
+        var = tk.StringVar(value="场次A")
+        picked: list[str] = []
+        sel = ModernSelect(self.root, var, ["场次A", "场次B"], command=picked.append)
+        sel.pack(fill="x")
+        sel._pick("场次B")
+        self.assertEqual(var.get(), "场次B")
+        self.assertEqual(picked, ["场次B"])
+
+        modes: list[str] = []
+        seg = SegmentControl(self.root, ["全部", "关键", "异常"], initial="全部", on_change=modes.append)
+        seg.pack()
+        seg.select("异常")
+        self.assertEqual(seg.current, "异常")
+        self.assertEqual(modes, ["异常"])
+
+    def test_action_banner_and_timeline_timings(self) -> None:
+        from gui.widgets import ActionBanner, Timeline
+
+        confirmed: list[int] = []
+        banner = ActionBanner(self.root, lambda: confirmed.append(1))
+        banner.set_reason("payment")
+        self.assertIn("付款", banner._title.cget("text"))
+
+        tl = Timeline(self.root)
+        tl.pack(fill="x")
+        tl.set_step_timings([("BUYING", 120, "ok"), ("SUBMIT", 1250, "FAIL")])
+        self.root.update()
+        self.assertEqual(tl._timings["BUYING"], (120, False))
+        self.assertEqual(tl._timings["SUBMIT"], (1250, True))
+
+
+@unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")
+class WindowTest(unittest.TestCase):
+    """主窗口能构建并响应状态更新。"""
+
+    def setUp(self) -> None:
+        from gui.app import MainWindow, discover_configs
+
+        configs = discover_configs() or [ROOT / "config" / "shows" / "example.yaml"]
+        self.window = MainWindow(configs, mock=True, config=configs[0])
+        self.window.update()
+
+    def tearDown(self) -> None:
+        # tkinter 的 Variable.__del__ 会在 GC 时回调 Tcl；
+        # 如果窗口已销毁、main loop 不在跑，就会触发 Tcl_AsyncDelete 崩溃。
+        # 所以先停线程、再在窗口仍存活时强制回收，最后才 destroy。
+        import gc
+
+        try:
+            self.window.state.stop()
+            if self.window.state.thread is not None:
+                self.window.state.thread.join(timeout=10)
+            gc.collect()
+            self.window.destroy()
+            gc.collect()
+        except Exception:
+            pass
+
+    def test_window_builds(self) -> None:
+        self.assertIsNotNone(self.window.cfg)
+        self.assertEqual(self.window.title(), "个人抢票框架 · 第二档")
+
+    def test_first_tick_renders(self) -> None:
+        self.window._refresh()
+        self.window.update()
+        self.assertEqual(self.window.m_risk._value.cget("text"), "0/3")
+
+    def test_mock_run_reaches_success(self) -> None:
+        self.window.start_run()
+        self.window.state.thread.join(timeout=40)
+        for _ in range(5):
+            self.window._refresh()
+            self.window.update()
+        snap = self.window.state.snapshot_copy()
+        self.assertEqual(snap.exit_code, 0)
+        self.assertIn("SUBMIT", [step[0] for step in snap.steps])
+
+    def test_dropdown_hides_yaml_extension(self) -> None:
+        self.assertNotIn(".yaml", self.window.config_var.get())
+        self.assertIn("示例歌手巡演-广州站", self.window.config_var.get())
+
+    def test_empty_store_opens_cleanly_and_dialog_saves(self) -> None:
+        import tempfile
+        from core.show_store import ShowStore
+        from gui.app import MainWindow
+        from gui.show_dialog import ShowEditorDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ShowStore(Path(tmp))
+            win = MainWindow(None, mock=False, store=store)
+            try:
+                self.assertIsNone(win.cfg)
+                self.assertEqual(win.entries, [])
+
+                saved_entries = []
+                dlg = ShowEditorDialog(win, store, on_saved=lambda e: saved_entries.append(e))
+                dlg._vars["show_name"].set("林俊杰-上海站")
+                dlg._vars["keyword"].set("林俊杰")
+                dlg._vars["sessions"].set("2026-12-28 周六 19:30")
+                dlg._vars["prices"].set("680")
+                dlg._vars["quantity"].set("1")
+                dlg._vars["viewers"].set("张三")
+                self.assertTrue(dlg.save())
+                self.assertEqual(len(saved_entries), 1)
+                win._on_show_saved(saved_entries[0])
+                self.assertEqual(win.config_var.get(), "林俊杰-上海站")
+                self.assertNotIn(".yaml", win.config_var.get())
+            finally:
+                win.destroy()
+
+    def test_all_controls_mapped_and_within_window_bounds(self) -> None:
+        """所有核心按钮与指标在 1200x780 窗口下必须可见且不被裁切。"""
+        self.window.geometry("1200x780")
+        self.window.update()
+        self.window._refresh()
+        self.window.update()
+
+        names = (
+            "badge_status", "badge_device", "mode_switch",
+            "config_menu", "btn_new_show", "btn_edit_show", "btn_del_show",
+            "btn_run", "btn_precheck", "btn_leak", "btn_stop",
+            "m_chain", "m_risk", "state_label", "hero_value", "timeline", "log_view",
+        )
+        wx = self.window.winfo_rootx()
+        wy = self.window.winfo_rooty()
+        for name in names:
+            widget = getattr(self.window, name)
+            self.assertEqual(widget.winfo_ismapped(), 1, f"{name} 未显示")
+            w = widget.winfo_width()
+            h = widget.winfo_height()
+            rx = widget.winfo_rootx() - wx
+            ry = widget.winfo_rooty() - wy
+            self.assertGreaterEqual(w, 40, f"{name} 宽度过小: {w}")
+            self.assertGreaterEqual(h, 20, f"{name} 高度过小: {h}")
+            self.assertGreaterEqual(rx, 0, f"{name} 左越界: {rx}")
+            self.assertGreaterEqual(ry, 0, f"{name} 上越界: {ry}")
+            self.assertLessEqual(rx + w, 1200, f"{name} 右越界: {rx + w}")
+            self.assertLessEqual(ry + h, 780, f"{name} 下越界: {ry + h}")
+
+
+if __name__ == "__main__":
+    unittest.main()

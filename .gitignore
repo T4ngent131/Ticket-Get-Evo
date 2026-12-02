@@ -1,0 +1,11 @@
+logs/
+__pycache__/
+*.pyc
+.venv/
+
+# 打包产物
+build/
+dist/
+*.spec
+crash.log
+

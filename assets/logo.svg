@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="个人抢票框架">
+  <title>个人抢票框架 · 第二档</title>
+  <rect width="512" height="512" rx="112" fill="#0A0A0A"/>
+  <g stroke-linecap="round">
+    <path d="M330 120 L300 150" stroke="#F0B040" stroke-width="10" opacity="0.9"/>
+    <path d="M358 146 L328 176" stroke="#F0B040" stroke-width="10" opacity="0.75"/>
+    <path d="M386 172 L356 202" stroke="#9A9A94" stroke-width="10" opacity="0.6"/>
+  </g>
+  <rect x="96" y="146" width="320" height="220" rx="34" fill="#F7F7F5"/>
+  <circle cx="96" cy="256" r="26" fill="#0A0A0A"/>
+  <circle cx="416" cy="256" r="26" fill="#0A0A0A"/>
+  <g stroke="#9A9A94" stroke-width="4" stroke-linecap="round">
+    <path d="M150 256 H162"/><path d="M174 256 H186"/>
+    <path d="M198 256 H210"/><path d="M222 256 H234"/>
+  </g>
+  <path d="M252 256 L292 296 L362 206" fill="none" stroke="#F0B040" stroke-width="26"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#9A9A94">
+    <circle cx="196" cy="408" r="5"/>
+    <circle cx="220" cy="408" r="5"/>
+    <circle cx="244" cy="408" r="5"/>
+  </g>
+</svg>

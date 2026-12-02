@@ -1,0 +1,27 @@
+# 一份场次配置示例：所有字段齐全，值换成你自己的即可。
+# 字段含义见 config/schema.md；platform 必须是 selectors/platforms.yaml 里注册的 key。
+platform: "damai"
+show:
+  name: "示例歌手巡演-广州站"
+  keyword: "示例歌手"
+  sale_time: "2026-01-01 12:00:00"
+target:
+  sessions: ["2026-01-10 周六 19:30", "2026-01-11 周日 19:30"]
+  prices: ["680", "580"]
+  quantity: 2
+  fallback: false
+viewers: ["张三", "李四"]
+seat:
+  mode: "no_seat"
+strategy:
+  preheat_seconds: 60
+  early_ms: 200
+  retry_interval_ms: 400
+  retry_timeout_s: 90
+  leak_interval_s: 3
+  leak_duration_min: 30
+human:
+  beep: true
+  launch_scrcpy: false
+device:
+  serial: ""

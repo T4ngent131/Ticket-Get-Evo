@@ -1,0 +1,552 @@
+"""核心状态机：READY → WAITING → BUYING → 选场次 → 选票档 → 确认 → 观演人 → 提交 → SUCCESS，另含 LEAK 捡漏。
+
+本文件不导入 uiautomator2，所有页面操作都经 Driver / 钩子完成。
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Callable
+
+from core.config_loader import ShowConfig, effective_retry_ms
+from core.logger import log_result
+from core.errors import PrecheckError, RiskControlError, SoldOutError, TakeoverRequired
+from core.flow_hooks import BaseFlowHooks, build_hooks
+from core.takeover import beep as default_beep
+from core.takeover import detect_takeover, wait_human as default_wait_human
+
+def _driver_frame(driver):
+    """兼容真实 Driver.frame() 与测试 FakeDriver。"""
+    frame_fn = getattr(driver, "frame", None)
+    return frame_fn() if callable(frame_fn) else nullcontext()
+
+
+def _exists_selectable(driver, text: str) -> bool:
+    """优先过滤 enabled='false' 节点；FakeDriver 不支持关键字参数时自动降级。"""
+    try:
+        return bool(driver.exists_text(text, require_enabled=True))
+    except TypeError:
+        return bool(driver.exists_text(text))
+MAX_SESSION_RETRY = 5
+SUBMIT_SETTLE_S = 1.0
+RISK_LIMIT = 3
+
+
+class State(str, Enum):
+    """流程状态。"""
+
+    READY = "READY"
+    WAITING = "WAITING"
+    BUYING = "BUYING"
+    SELECT_SESSION = "SELECT_SESSION"
+    SELECT_PRICE = "SELECT_PRICE"
+    CONFIRM = "CONFIRM"
+    SELECT_VIEWER = "SELECT_VIEWER"
+    SUBMIT = "SUBMIT"
+    SUCCESS = "SUCCESS"
+    LEAK = "LEAK"
+
+
+@dataclass
+class StepLog:
+    """单步执行记录。"""
+
+    state: str
+    ok: bool
+    elapsed_ms: int
+    detail: str = ""
+
+
+@dataclass
+class FlowResult:
+    """整个流程的结果。"""
+
+    state: State
+    steps: list[StepLog] = field(default_factory=list)
+    risk_count: int = 0
+    attempts: int = 0
+
+
+class Flow:
+    """抢票状态机。
+
+    参数:
+        driver: 实现 Driver 接口的对象（测试里用 FakeDriver）。
+        cfg: ShowConfig。
+        logger: 日志器。
+        sleep_fn / now_fn / wait_human_fn / beep_fn: 便于测试注入。
+        hooks: 流程变体钩子，默认按 cfg.flow_profile 构造。
+    """
+
+    def __init__(
+        self,
+        driver,
+        cfg: ShowConfig,
+        logger: logging.Logger,
+        *,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        now_fn: Callable[[], float] = time.time,
+        wait_human_fn: Callable[..., bool] = default_wait_human,
+        beep_fn: Callable[..., None] = default_beep,
+        hooks: BaseFlowHooks | None = None,
+    ) -> None:
+        self.driver = driver
+        self.cfg = cfg
+        self.logger = logger
+        self.hooks = hooks or build_hooks(cfg.flow_profile)
+        self._sleep = sleep_fn
+        self._now = now_fn
+        self._wait_human = wait_human_fn
+        self._beep = beep_fn
+        self.risk_count = 0
+        self.risk_limit = RISK_LIMIT
+        self.attempts = 0
+        self.steps: list[StepLog] = []
+        self._risk_seen: set[str] = set()
+        self.retry_interval_ms = effective_retry_ms(cfg)
+
+    # ------------------------------------------------------------ 基础
+    def _retry_interval_s(self) -> float:
+        return max(0.3, effective_retry_ms(self.cfg) / 1000.0)
+
+    def _enter(self, state: State) -> None:
+        self.logger.info("--> %s", state.value)
+
+    def _record(self, state: State, start: float, ok: bool, detail: str = "") -> None:
+        elapsed = int((time.perf_counter() - start) * 1000)
+        self.steps.append(StepLog(state.value, ok, elapsed, detail))
+        self.logger.info(
+            "%s 完成 ok=%s (+%dms)%s",
+            state.value,
+            ok,
+            elapsed,
+            f" {detail}" if detail else "",
+        )
+
+    def bump_risk(self, hit: str = "") -> int:
+        """累加风控计数；同一轮里同一个提示只计一次。"""
+        signature = hit or "risk"
+        if signature in self._risk_seen:
+            return self.risk_count
+        self._risk_seen.add(signature)
+        self.risk_count += 1
+        self.logger.warning("风控标记命中「%s」，累计 %d/%d 次", signature, self.risk_count, self.risk_limit)
+        return self.risk_count
+
+    def _check_risk(self) -> None:
+        hit = self.driver.marker_hit("risk_markers")
+        if not hit:
+            return
+        count = self.bump_risk(str(hit))
+        if count >= self.risk_limit:
+            log_result(self.logger, "RISK_STOP 已触发风控保护停机，今天不要再用该号高频重试（累计 %d 次）", count)
+            raise RiskControlError("风控保护停机：连续命中风控提示 3 次", count)
+
+    def _takeover(self, reason: str, message: str = "") -> None:
+        """需要人工接管：统一抛 TakeoverRequired 交给 main 处理。"""
+        self.logger.warning("转人工接管（%s）%s", reason, message)
+        raise TakeoverRequired(reason, message)
+
+    # ------------------------------------------------------------ READY / 预热
+    def _page_has_keyword(self) -> bool:
+        try:
+            texts = self.driver.current_texts()
+        except Exception as exc:
+            self.logger.warning("读取页面文本失败：%s", exc)
+            return False
+        keyword = self.cfg.show.keyword
+        return any(keyword in text for text in texts)
+
+    def ensure_ready(self) -> None:
+        """确认停在目标演出详情页；不在则尝试兜底点进一次，仍失败抛 PrecheckError。"""
+        start = time.perf_counter()
+        self._enter(State.READY)
+        if not self._page_has_keyword():
+            self.logger.warning("当前页没有关键字「%s」，尝试按关键字点进详情页（仅兜底一次）", self.cfg.show.keyword)
+            try:
+                self.driver.click_text(self.cfg.show.keyword, timeout_ms=800)
+                self._sleep(0.3)
+            except Exception as exc:
+                self.logger.warning("兜底点进失败：%s", exc)
+            if not self._page_has_keyword():
+                self._record(State.READY, start, False, "not_on_detail_page")
+                raise PrecheckError(
+                    f"当前页面未找到关键字「{self.cfg.show.keyword}」，请先在手机上打开目标演出详情页再运行"
+                )
+        self._record(State.READY, start, True, "detail_page_ok")
+
+    def preheat(self) -> None:
+        """开票前的预热回调：确认还在详情页 + 设备在线。"""
+        self.logger.info("预热：确认设备在线并停在详情页")
+        if not self._page_has_keyword():
+            self.logger.warning("预热时未在详情页（关键字「%s」未出现），尝试点进", self.cfg.show.keyword)
+            try:
+                self.driver.click_text(self.cfg.show.keyword, timeout_ms=800)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ 主流程
+    def run(self) -> FlowResult:
+        """从 WAITING 开始跑完整状态机。"""
+        self._enter(State.WAITING)
+        self._record(State.WAITING, time.perf_counter(), True, "sale_time_reached")
+        return self.run_from_buying()
+
+    def run_from_buying(self) -> FlowResult:
+        """从 BUYING 开始跑后续状态机（--leak-only 与捡漏切回也走这里）。"""
+        state = self._buying()
+        while True:
+            if state == State.SELECT_SESSION:
+                state = self._select_session()
+            elif state == State.SELECT_PRICE:
+                state = self._select_price()
+            elif state == State.CONFIRM:
+                state = self._confirm()
+            elif state == State.SELECT_VIEWER:
+                state = self._select_viewer()
+            elif state == State.SUBMIT:
+                state = self._submit()
+            elif state == State.SUCCESS:
+                return self._finish_success()
+            else:  # pragma: no cover - 防御
+                raise SoldOutError(f"状态机进入未知状态 {state}")
+
+    def _finish_success(self) -> FlowResult:
+        log_result(self.logger, "SUCCESS 已进入待付款页，脚本停止，请立即手动付款")
+        try:
+            self._beep(3, self.cfg.human.beep)
+        except Exception:
+            pass
+        try:
+            path = self.driver.screenshot("success")
+            if path:
+                self.logger.info("成功截图：%s", path)
+        except Exception as exc:
+            self.logger.warning("成功截图失败：%s", exc)
+        self._record(State.SUCCESS, time.perf_counter(), True, "payment_page")
+        return FlowResult(State.SUCCESS, list(self.steps), self.risk_count, self.attempts)
+
+    # ------------------------------------------------------------ BUYING
+    def _buying(self) -> State:
+        start = time.perf_counter()
+        self._enter(State.BUYING)
+        deadline = self._now() + float(self.cfg.strategy.retry_timeout_s)
+        interval = self._retry_interval_s()
+        attempt = 0
+        last_detail = ""
+
+        while True:
+            attempt += 1
+            self.attempts = attempt
+            self._risk_seen.clear()  # 进入新一轮尝试才允许风控计数 +1
+            try:
+                with _driver_frame(self.driver):
+                    self._check_risk()
+                    takeover = detect_takeover(self.driver)
+                    if takeover == "payment":
+                        self._record(State.BUYING, start, True, "payment_page")
+                        return State.SUCCESS
+                    if takeover in ("slider", "seat"):
+                        self._takeover(takeover, "BUYING 阶段检测到接管页面")
+                    not_started = self.driver.has_marker("not_started_markers")
+
+                if not_started:
+                    last_detail = "not_started"
+                else:
+                    result = self.driver.click_by_name("buy_button", timeout_ms=500)
+                    if not result.ok:
+                        last_detail = result.detail or "buy_button_not_found"
+                    else:
+                        self._sleep(0.05)
+                        last_detail = "clicked"
+            except TakeoverRequired:
+                raise
+            except RiskControlError:
+                raise
+            except Exception as exc:
+                last_detail = f"error:{exc}"
+                self.logger.warning("BUYING 第 %d 次尝试异常：%s", attempt, exc)
+
+            # 点击后给页面一点时间跳转（最多 ~0.8 秒），再判断去向
+            next_state = None
+            ready_at = self._now() + 0.8
+            while next_state is None and self._now() < ready_at:
+                next_state = self._classify_after_buy()
+                if next_state is None:
+                    self._sleep(0.08)
+            if next_state is not None:
+                self._record(State.BUYING, start, True, f"attempt={attempt} {last_detail}")
+                return next_state
+
+            if self.driver.has_marker("sold_out_markers"):
+                self._record(State.BUYING, start, False, "sold_out")
+                raise SoldOutError("详情页显示售罄/无票")
+
+            if self._now() >= deadline:
+                self._record(State.BUYING, start, False, f"timeout after {attempt} attempts")
+                raise SoldOutError(
+                    f"首开重试 {self.cfg.strategy.retry_timeout_s} 秒仍未进入选票页（最后状态：{last_detail}）"
+                )
+
+            self._sleep(interval)
+
+    def _classify_after_buy(self) -> State | None:
+        """点击购票后判断进入了哪一页。"""
+        with _driver_frame(self.driver):
+            if self.driver.has_marker("payment_page_markers"):
+                return State.SUCCESS
+            if self.driver.has_marker("slider_markers"):
+                self._takeover("slider", "点击购票后出现滑块验证")
+            if self.driver.has_marker("seat_page_markers"):
+                self._takeover("seat", "点击购票后直接进入选座页")
+            for session in self.cfg.target.sessions:
+                if self.driver.exists_text(session):
+                    return State.SELECT_SESSION
+            for price in self.cfg.target.prices:
+                if self.driver.exists_text(price):
+                    return State.SELECT_PRICE
+        return None
+
+    # ------------------------------------------------------------ 选场次
+    def _session_candidates(self) -> list[str]:
+        sessions = list(self.cfg.target.sessions)
+        return sessions if self.cfg.target.fallback else sessions[:1]
+
+    def _select_session(self) -> State:
+        start = time.perf_counter()
+        self._enter(State.SELECT_SESSION)
+        interval = self._retry_interval_s()
+        for session in self._session_candidates():
+            for try_index in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
+                if _exists_selectable(self.driver, session):
+                    result = self.driver.click_text(session, timeout_ms=500)
+                    if result.ok:
+                        self.logger.info("已选场次：%s", session)
+                        self._record(State.SELECT_SESSION, start, True, f"session={session}")
+                        return State.SELECT_PRICE
+                    self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
+                else:
+                    self.logger.warning("场次「%s」不存在或已置灰", session)
+                self._sleep(interval)
+        self._record(State.SELECT_SESSION, start, False, "no_available_session")
+        raise SoldOutError("所有候选场次均不可选（售罄/置灰），未找到可购票场次")
+
+    # ------------------------------------------------------------ 选票档
+    def _select_price(self) -> State:
+        start = time.perf_counter()
+        self._enter(State.SELECT_PRICE)
+        interval = self._retry_interval_s()
+        sessions = self._session_candidates()
+        prices = list(self.cfg.target.prices)
+        tried = 0
+        rounds = 1 if self.cfg.target.fallback else MAX_SESSION_RETRY
+        for attempt in range(rounds):
+            if attempt > 0:
+                self.logger.warning("票档全部不可用，第 %d 次重试选票档", attempt + 1)
+            for session_index, session in enumerate(sessions):
+                for price in prices:
+                    tried += 1
+                    with _driver_frame(self.driver):
+                        if self.driver.has_marker("sold_out_markers"):
+                            self.logger.warning("票档「%s」售罄", price)
+                            continue
+                        selectable = _exists_selectable(self.driver, price)
+                    if selectable:
+                        result = self.driver.click_text(price, timeout_ms=500)
+                        if result.ok:
+                            self.logger.info("已选票档：%s", price)
+                            self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                            return self._after_price_selected()
+                        self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
+                    else:
+                        self.logger.warning("票档「%s」不存在或不可选", price)
+                    self._sleep(interval)
+                # 当前场次组合试满，fallback 时回退重挑下一场次
+                if self.cfg.target.fallback and session_index < len(sessions) - 1:
+                    next_session = sessions[session_index + 1]
+                    self.logger.info(
+                        "场次「%s」票档全部不可用（已试 %d 组合），回退尝试下一场次「%s」",
+                        session,
+                        tried,
+                        next_session,
+                    )
+                    try:
+                        self.driver.press_back()
+                        self._sleep(0.3)
+                    except Exception:
+                        pass
+                    try:
+                        switch_res = self.driver.click_text(next_session, timeout_ms=500)
+                        if not switch_res.ok:
+                            self.logger.warning("切换场次「%s」失败（%s）", next_session, switch_res.detail)
+                    except Exception as exc:
+                        self.logger.warning("切换场次「%s」异常：%s", next_session, exc)
+        self._record(State.SELECT_PRICE, start, False, f"tried={tried}")
+        raise SoldOutError("所有场次×票档组合均不可用（售罄/置灰）")
+
+    def _after_price_selected(self) -> State:
+        """票档选完后的钩子分支：seat_first 平台会先到选座页。
+
+        seat_first 时人工选完座位并点到订单页，wait_human 返回后从 SELECT_VIEWER 继续（不是直接 SUCCESS）。
+        """
+        seat_marker = self.hooks.after_price_selected(self.driver)
+        if seat_marker == "seat":
+            self._handle_seat_page()
+            return State.SELECT_VIEWER
+        return State.CONFIRM
+
+    def _handle_seat_page(self) -> None:
+        """处理选座页：按 profile 决定是人机接管后继续还是转人工结束。"""
+        outcome = self.hooks.on_seat_page(self.driver)
+        self.logger.info("检测到选座页，转人工选座（profile=%s, outcome=%s）", self.hooks.profile, outcome)
+        if outcome == "resume":
+            self._wait_human(self.driver, "seat", self.logger, self.cfg.human.beep)
+            return
+        self._takeover("seat", "进入选座页，需人工选座")
+
+    # ------------------------------------------------------------ 确认
+    def _confirm(self) -> State:
+        start = time.perf_counter()
+        self._enter(State.CONFIRM)
+        interval = self._retry_interval_s()
+        quantity = self.cfg.target.quantity
+        if quantity > 1:
+            for index in range(quantity - 1):
+                result = self.driver.click_by_name("quantity_plus", timeout_ms=500)
+                if not result.ok:
+                    # 数量点不上去就有提交错单风险，必须转人工，不许猜
+                    self._record(State.CONFIRM, start, False, f"quantity_plus_failed:{result.detail}")
+                    self._takeover(
+                        "viewer_confirm",
+                        f"数量 + 按钮点不动（第 {index + 1}/{quantity - 1} 次，{result.detail}），请人工把数量改成 {quantity}",
+                    )
+                self._sleep(0.05)
+        result = self.driver.click_by_name("confirm_button", timeout_ms=600)
+        if not result.ok:
+            try:
+                path = self.driver.screenshot("confirm_failed")
+                if path:
+                    self.logger.warning("确认按钮找不到，已截图：%s", path)
+            except Exception:
+                pass
+            self._record(State.CONFIRM, start, False, result.detail or "confirm_not_found")
+            self._takeover("viewer_confirm", "选票页确认按钮找不到，请人工确认订单页")
+        self._sleep(interval)
+        if self.driver.has_marker("payment_page_markers"):
+            self._record(State.CONFIRM, start, True, "payment")
+            return State.SUCCESS
+        if self.driver.has_marker("slider_markers"):
+            self._takeover("slider", "确认后出现验证")
+        self._record(State.CONFIRM, start, True, "confirmed")
+        if not self.hooks.viewer_required(self.driver):
+            self.logger.info("当前 profile 检测不到观演人区，跳过观演人选择直接提交")
+            return State.SUBMIT
+        return State.SELECT_VIEWER
+
+    # ------------------------------------------------------------ 观演人
+    def _select_viewer(self) -> State:
+        start = time.perf_counter()
+        self._enter(State.SELECT_VIEWER)
+        interval = self._retry_interval_s()
+        quantity = self.cfg.target.quantity
+        for name in self.cfg.viewers:
+            if name and self.driver.exists_text(name):
+                result = self.driver.click_text(name, timeout_ms=500)
+                if not result.ok:
+                    self.logger.warning("观演人「%s」点击失败（%s）", name, result.detail)
+            else:
+                self.logger.warning("观演人「%s」不在当前页面", name)
+            self._sleep(0.05)
+        self._sleep(interval)
+
+        count = self.driver.selected_viewer_count()
+        if count is None:
+            if self.hooks.viewer_count_missing() == "continue":
+                self.logger.warning("该平台读不到已勾选人数，按 profile 约定仅告警继续（quantity=%d）", quantity)
+                self._record(State.SELECT_VIEWER, start, True, "count_unknown_allowed")
+                return State.SUBMIT
+            self.logger.warning("读不到已勾选观演人数量，重勾一次")
+            self._reclick_viewers()
+            count = self.driver.selected_viewer_count()
+            if count is None:
+                self._record(State.SELECT_VIEWER, start, False, "count_unreadable")
+                self._takeover("viewer_confirm", "读不到已勾选观演人数量，请人工核对后再提交")
+
+        if count != quantity:
+            self.logger.warning("已勾选观演人 %d 人，期望 %d 人，重勾一次", count, quantity)
+            self._reclick_viewers()
+            count = self.driver.selected_viewer_count()
+        if count != quantity:
+            self._record(State.SELECT_VIEWER, start, False, f"count={count} expected={quantity}")
+            self._takeover("viewer_confirm", f"观演人勾选数量 {count} 与购票数量 {quantity} 不一致")
+
+        self._record(State.SELECT_VIEWER, start, True, f"viewers={count}")
+        return State.SUBMIT
+
+    def _reclick_viewers(self) -> None:
+        for name in self.cfg.viewers:
+            if name and self.driver.exists_text(name):
+                self.driver.click_text(name, timeout_ms=500)
+                self._sleep(0.05)
+
+    # ------------------------------------------------------------ 提交
+    def _submit(self) -> State:
+        start = time.perf_counter()
+        self._enter(State.SUBMIT)
+
+        # 提交前断言：观演人数、风控标记、提交按钮三件事都要过（§9.3，不可跳过）
+        with _driver_frame(self.driver):
+            required = self.hooks.viewer_required(self.driver)
+            count = self.driver.selected_viewer_count()
+            if required and count is None:
+                self._record(State.SUBMIT, start, False, "viewer_count_unreadable")
+                self._takeover("viewer_confirm", "提交前读不到观演人数量，请人工核对后再提交")
+            if count is not None and count != self.cfg.target.quantity:
+                self._record(State.SUBMIT, start, False, f"viewer_count={count}")
+                self._takeover("viewer_confirm", f"提交前发现观演人 {count} 人，与购票数量不一致")
+
+            risk_hit = self.driver.marker_hit("risk_markers")
+        if risk_hit:
+            count_risk = self.bump_risk(str(risk_hit))
+            if count_risk >= self.risk_limit:
+                self._record(State.SUBMIT, start, False, "risk_stop")
+                raise RiskControlError("风控保护停机：提交前命中风控提示 3 次", count_risk)
+            self._record(State.SUBMIT, start, False, "risk_retry")
+            return self._buying()
+
+        result = self.driver.click_by_name("submit_order_button", timeout_ms=600)
+        if not result.ok:
+            self._record(State.SUBMIT, start, False, result.detail or "submit_not_found")
+            self._takeover("viewer_confirm", "找不到提交订单按钮，请人工确认当前页面")
+
+        self._sleep(SUBMIT_SETTLE_S)
+        with _driver_frame(self.driver):
+            if self.driver.has_marker("payment_page_markers"):
+                self._record(State.SUBMIT, start, True, "payment_page")
+                return State.SUCCESS
+            if self.driver.has_marker("slider_markers"):
+                self._record(State.SUBMIT, start, False, "slider")
+                self._takeover("slider", "提交后出现滑块验证")
+            hit = self.driver.marker_hit("risk_markers")
+            if hit:
+                count_risk = self.bump_risk(str(hit))
+                if count_risk >= self.risk_limit:
+                    self._record(State.SUBMIT, start, False, "risk_stop")
+                    raise RiskControlError("风控保护停机：提交后命中风控提示 3 次", count_risk)
+                self._record(State.SUBMIT, start, False, f"risk:{hit}")
+                return self._buying()
+            if self.driver.has_marker("seat_page_markers"):
+                self._record(State.SUBMIT, start, False, "seat")
+                self._takeover("seat", "提交后出现选座页")
+
+        self.logger.warning("提交后未检测到付款页标记，交给人工确认")
+        self._record(State.SUBMIT, start, True, "submitted_unknown")
+        self._takeover("viewer_confirm", "已点提交但未识别到付款页，请人工确认订单状态")
+        return State.SUCCESS  # pragma: no cover
+
+
+__all__ = ["Flow", "FlowResult", "StepLog", "State"]
