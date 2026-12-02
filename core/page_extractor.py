@@ -113,9 +113,15 @@ def extract_keyword(title: str) -> str:
     text = re.sub(r"^[【\[][^】\]]{1,10}[】\]]\s*", "", text)
     # 去掉开头的「杭州·」「广州·」「北京丨」等城市前缀
     text = re.sub(r"^[\u4e00-\u9fa5]{2,4}[·•丨|]\s*", "", text)
-    part = re.split(r"[\s\-—–|｜/·(（【「『《：:]+", text)[0].strip()
-    if len(part) >= 2:
-        return part[:8]
+    parts = [p.strip() for p in re.split(r"[\s\-—–|｜/·(（【「『《：:]+", text) if p.strip()]
+    for part in parts:
+        # 跳过纯年份/纯数字前缀（如 "2026 陈小春 ..." 不取 "2026"）
+        if re.fullmatch(r"\d{2,4}", part):
+            continue
+        if len(part) >= 2:
+            return part[:8]
+    if parts:
+        return parts[0][:8]
     return text[:8]
 
 
@@ -277,20 +283,23 @@ def parse_page_boxes(
             continue
 
         if not _PRICE_RANGE_RE.search(text):
-            m_tier = _PRICE_TIER_RE.match(text)
+            clean_price = re.sub(r"(?:缺货登记|暂时无票|已售罄|无票|预售|热卖)+$", "", text).strip()
+            if not clean_price:
+                continue
+            m_tier = _PRICE_TIER_RE.match(clean_price)
             if m_tier:
                 val = int(m_tier.group(1))
                 # 纯数字且恰好是详情页价格区间端点的，忽略
-                if text.isdigit() and text in range_bounds:
+                if clean_price.isdigit() and clean_price in range_bounds:
                     continue
                 if 50 <= val <= 20000:
-                    prices.append(text)
+                    prices.append(clean_price)
                 continue
-            m_yuan = _PRICE_YUAN_RE.search(text)
-            if m_yuan and len(text) <= 18 and not any(k in text for k in ("起", "优惠", "满减", "立减")):
+            m_yuan = _PRICE_YUAN_RE.search(clean_price)
+            if m_yuan and len(clean_price) <= 18 and not any(k in clean_price for k in ("起", "优惠", "满减", "立减")):
                 val = int(m_yuan.group(1) or m_yuan.group(2))
                 if 50 <= val <= 20000:
-                    prices.append(text)
+                    prices.append(clean_price)
                 continue
 
         if viewer_context and is_plausible_viewer_name(text):

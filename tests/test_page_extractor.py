@@ -17,6 +17,7 @@ class PageExtractorTest(unittest.TestCase):
         self.assertEqual(extract_keyword("【广州】2026示例歌手巡回演唱会-广州站"), "2026示例歌手")
         self.assertEqual(extract_keyword("周杰伦嘉年华世界巡回演唱会"), "周杰伦嘉年华世界")
         self.assertEqual(extract_keyword("演唱会广州·梁咏琪 LOVE GiGi爱自己 巡回演唱会-广州站"), "梁咏琪")
+        self.assertEqual(extract_keyword("广州·2026 陈小春 BIGMAN人一個 巡回演唱会 - 广州站"), "陈小春")
 
     def test_parse_damai_detail_and_ticket_texts(self) -> None:
         texts = [
@@ -93,6 +94,9 @@ class PageExtractorTest(unittest.TestCase):
         self.assertEqual(page.sessions, ["2026.12.05周六19:00"])
         self.assertEqual(page.prices, [])
         self.assertEqual(page.viewers, [])
+
+        sku_page = parse_page_texts(["488元", "688元缺货登记", "888元缺货登记", "1088元"], package_name="cn.damai")
+        self.assertEqual(sku_page.prices, ["488元", "688元", "888元", "1088元"])
 
         with tempfile.TemporaryDirectory() as tmp:
             shows_dir = Path(tmp) / "shows"
