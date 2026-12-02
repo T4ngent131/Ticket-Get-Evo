@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -231,8 +232,51 @@ class ShowStore:
 
         target = existing_path if existing_path is not None else (self.directory / f"show_{uuid.uuid4().hex[:8]}.yaml")
         target.write_text(text, encoding="utf-8")
+        add_saved_viewers(cfg.viewers, self.directory)
         return ShowEntry(path=target, display_name=cfg.show.name, cfg=cfg, is_demo=False)
 
     def delete_show(self, path: Path) -> None:
         if path.is_file():
             path.unlink()
+
+
+def viewers_library_path(directory: Path | None = None) -> Path:
+    base = Path(directory) if directory is not None else user_shows_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return base.parent / "viewers.json" if base.name == "shows" else base / "viewers.json"
+
+
+def load_saved_viewers(directory: Path | None = None) -> list[str]:
+    path = viewers_library_path(directory)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x).strip() for x in data if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def save_saved_viewers(viewers: list[str], directory: Path | None = None) -> None:
+    path = viewers_library_path(directory)
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for v in viewers:
+        name = str(v).strip()
+        if name and name not in seen:
+            seen.add(name)
+            cleaned.append(name)
+    path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def add_saved_viewers(names: list[str], directory: Path | None = None) -> list[str]:
+    current = load_saved_viewers(directory)
+    merged = list(current)
+    for n in names:
+        cleaned = str(n).strip()
+        if cleaned and cleaned not in merged:
+            merged.append(cleaned)
+    save_saved_viewers(merged, directory)
+    return merged

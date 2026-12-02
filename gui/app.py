@@ -358,6 +358,12 @@ class HistoryDialog(tk.Toplevel):
         self.geometry("560x460")
         self.minsize(460, 320)
         self.transient(master)
+        try:
+            ico = resolve_resource("assets", "app.ico")
+            if ico.is_file():
+                self.iconbitmap(str(ico))
+        except Exception:
+            pass
         self._on_pick = on_pick
         self._records: list = []
 

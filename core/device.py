@@ -13,6 +13,29 @@ from pathlib import Path
 from core.errors import DeviceError
 
 
+def _pick_serial_from_list(serials: list[str]) -> str:
+    """在未指定 serial 时，从在线设备列表里挑选唯一默认设备。
+
+    MuMu 等模拟器会同时暴露 `127.0.0.1:16384` 与 `emulator-5554`，
+    属于同一台模拟器的双入口，此时自动优先选用 `127.0.0.1:*`；
+    只有存在多台物理真机时才报错要求用户指定 `device.serial`。
+    """
+    if not serials:
+        return ""
+    if len(serials) == 1:
+        return serials[0]
+    physical = [s for s in serials if not s.startswith(("127.0.0.1:", "emulator-"))]
+    if len(physical) <= 1:
+        for s in serials:
+            if s.startswith("127.0.0.1:"):
+                return s
+        return serials[0]
+    raise DeviceError(
+        f"检测到多台在线设备（{', '.join(serials)}），"
+        "请在场次配置的「高级策略设置 → 指定设备序列号」中填写目标设备"
+    )
+
+
 class Device:
     """一台通过 USB 连接的安卓真机。"""
 
@@ -34,7 +57,20 @@ class Device:
                 f"无法导入 uiautomator2（{exc}）；请先 python -m pip install -r requirements.txt"
             ) from exc
         try:
-            self._d = u2.connect(self.serial) if self.serial else u2.connect()
+            target_serial = self.serial
+            if not target_serial:
+                try:
+                    import adbutils
+
+                    serials = [d.serial for d in adbutils.adb.device_list()]
+                except Exception:
+                    serials = []
+                target_serial = _pick_serial_from_list(serials)
+                if target_serial:
+                    self.serial = target_serial
+            self._d = u2.connect(target_serial) if target_serial else u2.connect()
+        except DeviceError:
+            raise
         except Exception as exc:
             raise DeviceError(
                 "连接安卓设备失败：请检查 USB 线是否插好、手机是否开启开发者选项与 USB 调试、"

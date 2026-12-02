@@ -595,3 +595,103 @@ class ActionBanner(tk.Frame):
         self._desc.configure(text=desc, bg=bg)
         self._btn.master.configure(bg=bg)
         self._btn.configure(bg=bg)
+
+
+class ChipGroup(tk.Frame):
+    """可点选胶囊组：支持单选、多选以及按点击顺序标注优先级（1. / 2.）。"""
+
+    def __init__(
+        self,
+        master,
+        items: list[str] | None = None,
+        *,
+        multi: bool = True,
+        ordered: bool = False,
+        max_cols: int = 4,
+        on_change: Callable[[list[str]], None] | None = None,
+        master_bg: str = T.CARD,
+    ) -> None:
+        super().__init__(master, bg=master_bg)
+        self._master_bg = master_bg
+        self._multi = multi
+        self._ordered = ordered
+        self._max_cols = max(1, int(max_cols))
+        self._on_change = on_change
+        self._items: list[str] = []
+        self._selected: list[str] = []
+        self._labels: dict[str, tk.Label] = {}
+        self.set_items(items or [])
+
+    @property
+    def selected(self) -> list[str]:
+        return list(self._selected)
+
+    def set_items(self, items: list[str], selected: list[str] | None = None) -> None:
+        self._items = [str(x).strip() for x in items if str(x).strip()]
+        if selected is not None:
+            self._selected = [s for s in selected if s in self._items]
+        else:
+            self._selected = [s for s in self._selected if s in self._items]
+        self._rebuild()
+
+    def set_selected(self, selected: list[str], *, notify: bool = False) -> None:
+        self._selected = [s for s in selected if s in self._items]
+        self._sync_styles()
+        if notify and callable(self._on_change):
+            self._on_change(list(self._selected))
+
+    def _rebuild(self) -> None:
+        for child in list(self.winfo_children()):
+            child.destroy()
+        self._labels.clear()
+        row_frame = None
+        for idx, item in enumerate(self._items):
+            if idx % self._max_cols == 0:
+                row_frame = tk.Frame(self, bg=self._master_bg)
+                row_frame.pack(fill="x", pady=(0, 4))
+            lbl = tk.Label(
+                row_frame,
+                text=item,
+                font=(T.FONT_FAMILY, T.SIZE_TINY),
+                padx=10,
+                pady=3,
+                cursor="hand2",
+                bd=0,
+                highlightthickness=1,
+            )
+            lbl.pack(side="left", padx=(0, 6))
+            lbl.bind("<Button-1>", lambda _e, v=item: self.toggle(v))
+            self._labels[item] = lbl
+        self._sync_styles()
+
+    def toggle(self, item: str) -> None:
+        if item not in self._items:
+            return
+        if self._multi:
+            if item in self._selected:
+                self._selected.remove(item)
+            else:
+                self._selected.append(item)
+        else:
+            self._selected = [item]
+        self._sync_styles()
+        if callable(self._on_change):
+            self._on_change(list(self._selected))
+
+    def _sync_styles(self) -> None:
+        for item, lbl in self._labels.items():
+            if item in self._selected:
+                prefix = f"{self._selected.index(item) + 1}. " if (self._multi and self._ordered) else ""
+                lbl.configure(
+                    text=f"{prefix}{item}",
+                    bg=T.ACCENT,
+                    fg=T.ACCENT_FG,
+                    highlightbackground=T.ACCENT,
+                )
+            else:
+                lbl.configure(
+                    text=item,
+                    bg=T.CARD_MUTED,
+                    fg=T.TEXT,
+                    highlightbackground=T.BORDER_STRONG,
+                )

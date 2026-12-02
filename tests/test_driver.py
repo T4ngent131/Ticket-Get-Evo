@@ -443,5 +443,19 @@ class SnapshotFrameTest(unittest.TestCase):
         self.assertGreaterEqual(len(raw.queries), 1)
 
 
+class DeviceSerialPickTest(unittest.TestCase):
+    """默认序列号选择：兼容模拟器双入口，多真机时明确报错。"""
+
+    def test_pick_serial_handles_single_emulator_and_multi_physical(self) -> None:
+        from core.device import _pick_serial_from_list
+        from core.errors import DeviceError
+
+        self.assertEqual(_pick_serial_from_list([]), "")
+        self.assertEqual(_pick_serial_from_list(["ABC123"]), "ABC123")
+        self.assertEqual(_pick_serial_from_list(["emulator-5554", "127.0.0.1:16384"]), "127.0.0.1:16384")
+        with self.assertRaises(DeviceError):
+            _pick_serial_from_list(["PHY001", "PHY002"])
+
+
 if __name__ == "__main__":
     unittest.main()

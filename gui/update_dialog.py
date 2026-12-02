@@ -20,6 +20,7 @@ from core.updater import (
     load_update_settings,
     save_update_settings,
 )
+from core.paths import resolve_resource
 from core.version import APP_VERSION
 from gui import theme as T
 from gui.widgets import MeterBar, Pill
@@ -41,6 +42,12 @@ class UpdateDialog(tk.Toplevel):
         self.geometry("520x560")
         self.minsize(480, 500)
         self.transient(master)
+        try:
+            ico = resolve_resource("assets", "app.ico")
+            if ico.is_file():
+                self.iconbitmap(str(ico))
+        except Exception:
+            pass
         self._on_restart = on_restart_for_update
         self._settings = load_update_settings()
         self._release: ReleaseInfo | None = None

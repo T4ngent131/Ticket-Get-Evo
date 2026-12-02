@@ -212,6 +212,56 @@ class WidgetTest(unittest.TestCase):
         self.assertEqual(tl._timings["BUYING"], (120, False))
         self.assertEqual(tl._timings["SUBMIT"], (1250, True))
 
+    def test_chip_group_ordered_and_single_select(self) -> None:
+        from gui.widgets import ChipGroup
+
+        events: list[list[str]] = []
+        chips = ChipGroup(self.root, ["680", "580", "380"], multi=True, ordered=True, on_change=events.append)
+        chips.pack()
+        chips.toggle("580")
+        chips.toggle("680")
+        self.assertEqual(chips.selected, ["580", "680"])
+        self.assertEqual(chips._labels["580"].cget("text"), "1. 580")
+        self.assertEqual(chips._labels["680"].cget("text"), "2. 680")
+
+        single = ChipGroup(self.root, ["今天", "明天"], multi=False)
+        single.pack()
+        single.toggle("今天")
+        single.toggle("明天")
+        self.assertEqual(single.selected, ["明天"])
+
+    def test_show_dialog_one_click_chips_and_extract(self) -> None:
+        import tempfile
+        from core.page_extractor import ExtractedPage
+        from core.show_store import ShowStore, add_saved_viewers
+        from gui.show_dialog import ShowEditorDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ShowStore(Path(tmp))
+            add_saved_viewers(["张三", "李四"], store.directory)
+            dlg = ShowEditorDialog(self.root, store)
+            try:
+                dlg.apply_extracted_page(
+                    ExtractedPage(
+                        platform="damai",
+                        show_name="【杭州】陈奕迅演唱会",
+                        keyword="陈奕迅",
+                        sale_time="2026-12-25 13:18:00",
+                        sessions=["2026-12-30 周三 19:30"],
+                        prices=["680", "580"],
+                    )
+                )
+                self.assertEqual(dlg._vars["show_name"].get(), "【杭州】陈奕迅演唱会")
+                self.assertEqual(dlg._vars["keyword"].get(), "陈奕迅")
+                self.assertEqual(dlg._vars["sale_time"].get(), "2026-12-25 13:18:00")
+                # 点选 2 个观演人自动同步张数 = 2
+                dlg._viewer_chips.toggle("张三")
+                dlg._viewer_chips.toggle("李四")
+                self.assertEqual(dlg._vars["quantity"].get(), "2")
+                self.assertEqual(dlg._qty_seg.current, "2")
+            finally:
+                dlg.destroy()
+
 
 @unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")
 class WindowTest(unittest.TestCase):

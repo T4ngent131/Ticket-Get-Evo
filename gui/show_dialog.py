@@ -1,26 +1,46 @@
-"""软件内场次配置弹窗：新建/编辑场次，基础项 + 可折叠高级策略项。"""
+"""软件内场次配置弹窗：一键读取手机当前页 + 快捷点选（时间/场次/票档/常用观演人）+ 可折叠高级策略。"""
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
+from datetime import datetime, timedelta
 from pathlib import Path
+from tkinter import simpledialog
 from typing import Callable
 
-from core.config_loader import ShowConfig
+from core.config_loader import ShowConfig, sale_timezone
 from core.errors import ConfigError
+from core.page_extractor import ExtractedPage, capture_from_device, extract_keyword
+from core.paths import resolve_resource
 from core.selectors import load_platform_registry
 from core.show_store import (
     ShowEntry,
     ShowStore,
+    add_saved_viewers,
     config_to_form_dict,
     form_to_config_dict,
+    load_saved_viewers,
+    split_items,
 )
 from gui import theme as T
-from gui.widgets import Pill
+from gui.widgets import ChipGroup, ModernSelect, Pill, SegmentControl
+
+DEFAULT_PRICE_CHIPS = ["380", "580", "680", "880", "1080", "1280"]
+QUICK_TIMES = ["10:00", "11:00", "12:00", "13:18", "15:00", "18:00", "20:00"]
+
+
+def _set_dialog_icon(win: tk.Toplevel) -> None:
+    try:
+        ico = resolve_resource("assets", "app.ico")
+        if ico.is_file():
+            win.iconbitmap(str(ico))
+    except Exception:
+        pass
 
 
 class ShowEditorDialog(tk.Toplevel):
-    """新建或编辑场次配置的模态表单弹窗。"""
+    """新建或编辑场次配置的模态表单弹窗（以一键点选为主，极少手打）。"""
 
     def __init__(
         self,
@@ -36,17 +56,22 @@ class ShowEditorDialog(tk.Toplevel):
         self.existing_path = existing_path
         self.on_saved = on_saved
         self._advanced_open = False
+        self._keyword_touched = bool(initial_cfg is not None)
+        self._selected_day_offset = 1
+        self._selected_hm = "12:00"
 
         is_edit = initial_cfg is not None and existing_path is not None
         self.title("编辑场次" if is_edit else "新建场次")
         self.configure(bg=T.BG)
-        self.geometry("520x620")
-        self.minsize(480, 520)
+        self.geometry("560x700")
+        self.minsize(500, 560)
         self.transient(master)
+        _set_dialog_icon(self)
 
         defaults = config_to_form_dict(initial_cfg)
         self._vars: dict[str, tk.Variable] = {}
         self._platform_map: dict[str, str] = {}
+        self._platform_rev: dict[str, str] = {}
 
         self._build_ui(defaults, is_edit=is_edit)
         self.grab_set()
@@ -63,11 +88,30 @@ class ShowEditorDialog(tk.Toplevel):
         ).pack(anchor="w")
         tk.Label(
             head,
-            text="配置保存在软件内部，无需手动编辑 YAML 文件",
+            text="手机打开演出详情页后点「一键读取」，或直接点选下方胶囊快速配置",
             bg=T.BG,
             fg=T.TEXT_FAINT,
             font=(T.FONT_FAMILY, T.SIZE_TINY),
         ).pack(anchor="w")
+
+        # 顶部一键读取手机当前页
+        capture_bar = tk.Frame(self, bg=T.CARD_MUTED, highlightthickness=1, highlightbackground=T.BORDER, padx=12, pady=8)
+        capture_bar.pack(fill="x", padx=T.PAD, pady=(0, T.PAD_S))
+        self._btn_capture = Pill(
+            capture_bar, "一键读取手机当前页", self.capture_current_page,
+            primary=True, width=152, height=28, font_size=T.SIZE_SMALL, master_bg=T.CARD_MUTED,
+        )
+        self._btn_capture.pack(side="left")
+        self._capture_hint = tk.Label(
+            capture_bar,
+            text="自动识别平台、演出名、开票时间与场次/票档",
+            bg=T.CARD_MUTED,
+            fg=T.TEXT_MUTED,
+            font=(T.FONT_FAMILY, T.SIZE_TINY),
+            wraplength=340,
+            justify="left",
+        )
+        self._capture_hint.pack(side="left", padx=(10, 0))
 
         # 中部可滚动表单区
         outer = tk.Frame(self, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
@@ -83,7 +127,7 @@ class ShowEditorDialog(tk.Toplevel):
         canvas.pack(side="left", fill="both", expand=True, padx=12, pady=10)
         scrollbar.pack(side="right", fill="y")
 
-        # 平台列表
+        # 平台选择（ModernSelect）
         registry = load_platform_registry()
         platform_labels: list[str] = []
         selected_label = ""
@@ -91,6 +135,7 @@ class ShowEditorDialog(tk.Toplevel):
             suffix = "（骨架）" if info.status == "skeleton" else ""
             label = f"{info.display_name}{suffix}"
             self._platform_map[label] = info.id
+            self._platform_rev[info.id] = label
             platform_labels.append(label)
             if info.id == defaults["platform"]:
                 selected_label = label
@@ -99,57 +144,100 @@ class ShowEditorDialog(tk.Toplevel):
 
         self._vars["platform_label"] = tk.StringVar(value=selected_label)
         self._add_label(body, "购票平台")
-        menu = tk.OptionMenu(body, self._vars["platform_label"], *platform_labels)
-        menu.configure(
-            bg=T.CARD, fg=T.TEXT, activebackground=T.CARD_MUTED,
-            bd=0, highlightthickness=1, highlightbackground=T.BORDER,
-            font=(T.FONT_FAMILY, T.SIZE_BODY), anchor="w",
+        self._platform_select = ModernSelect(
+            body, self._vars["platform_label"], platform_labels, master_bg=T.CARD
         )
-        menu.pack(fill="x", pady=(2, 8))
+        self._platform_select.pack(fill="x", pady=(2, 8))
 
+        # 演出名称 + 智能联动关键字
         self._add_entry(body, "show_name", "演出名称（仅用于软件内显示）", defaults["show_name"])
-        self._add_entry(body, "keyword", "详情页关键字（用于确认停在正确演出页）", defaults["keyword"])
-        self._add_entry(body, "sale_time", "开票时间（YYYY-MM-DD HH:MM:SS）", defaults["sale_time"])
-        self._add_entry(body, "sessions", "目标场次（多个用逗号或顿号分隔，按优先级）", defaults["sessions"])
-        self._add_entry(body, "prices", "目标票档（如 680, 580，多个用逗号分隔）", defaults["prices"])
+        self._vars["show_name"].trace_add("write", lambda *_: self._on_show_name_change())
 
-        row_qv = tk.Frame(body, bg=T.CARD)
-        row_qv.pack(fill="x", pady=(0, 8))
-        row_qv.grid_columnconfigure(0, weight=0, minsize=90)
-        row_qv.grid_columnconfigure(1, weight=1)
+        self._add_entry(body, "keyword", "详情页关键字（自动提取，可微调）", defaults["keyword"])
+        self._vars["keyword"].trace_add("write", lambda *_: self._on_keyword_edit())
 
-        tk.Label(row_qv, text="购票张数", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).grid(
-            row=0, column=0, sticky="w"
+        # 开票时间 + 快捷点选胶囊
+        self._add_label(body, "开票时间（点选快捷时间或微调）")
+        day_row = tk.Frame(body, bg=T.CARD)
+        day_row.pack(fill="x", pady=(2, 4))
+        self._day_chips = ChipGroup(
+            day_row, ["今天", "明天", "后天"], multi=False, max_cols=3,
+            on_change=self._on_day_pick, master_bg=T.CARD,
         )
-        self._vars["quantity"] = tk.StringVar(value=str(defaults["quantity"]))
-        qty_menu = tk.OptionMenu(row_qv, self._vars["quantity"], "1", "2", "3", "4")
-        qty_menu.configure(
-            bg=T.CARD, fg=T.TEXT, bd=0, highlightthickness=1, highlightbackground=T.BORDER,
-            font=(T.FONT_FAMILY, T.SIZE_BODY),
+        self._day_chips.pack(side="left")
+        self._time_chips = ChipGroup(
+            body, QUICK_TIMES, multi=False, max_cols=7,
+            on_change=self._on_time_pick, master_bg=T.CARD,
         )
-        qty_menu.grid(row=1, column=0, sticky="ew", padx=(0, 10), pady=(2, 0))
+        self._time_chips.pack(fill="x", pady=(0, 4))
+        self._vars["sale_time"] = tk.StringVar(value=defaults["sale_time"])
+        self._make_entry(body, self._vars["sale_time"]).pack(fill="x", pady=(0, 8))
 
-        tk.Label(
-            row_qv, text="观演人姓名（须与张数一致，逗号分隔）",
-            bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL),
-        ).grid(row=0, column=1, sticky="w")
-        self._vars["viewers"] = tk.StringVar(value=str(defaults["viewers"]))
-        self._make_entry(row_qv, self._vars["viewers"]).grid(row=1, column=1, sticky="ew", pady=(2, 0))
+        # 目标场次 + 候选胶囊
+        self._add_label(body, "目标场次（点选按优先级排序，也可手动补充）")
+        self._session_chips = ChipGroup(
+            body, [], multi=True, ordered=True, max_cols=2,
+            on_change=self._on_sessions_pick, master_bg=T.CARD,
+        )
+        self._session_chips.pack(fill="x")
+        self._vars["sessions"] = tk.StringVar(value=defaults["sessions"])
+        self._make_entry(body, self._vars["sessions"]).pack(fill="x", pady=(2, 8))
 
-        row_opt = tk.Frame(body, bg=T.CARD)
-        row_opt.pack(fill="x", pady=(0, 8))
-        self._vars["seat_mode"] = tk.StringVar(value=str(defaults["seat_mode"]))
-        tk.Label(row_opt, text="选座模式", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(
+        # 目标票档 + 常用/抓取票档胶囊
+        self._add_label(body, "目标票档（点选按优先级排序，也可手动补充）")
+        initial_prices = split_items(defaults["prices"])
+        price_pool = list(dict.fromkeys([*DEFAULT_PRICE_CHIPS, *initial_prices]))
+        self._price_chips = ChipGroup(
+            body, price_pool, multi=True, ordered=True, max_cols=6,
+            on_change=self._on_prices_pick, master_bg=T.CARD,
+        )
+        self._price_chips.set_selected(initial_prices)
+        self._price_chips.pack(fill="x", pady=(2, 2))
+        self._vars["prices"] = tk.StringVar(value=defaults["prices"])
+        self._make_entry(body, self._vars["prices"]).pack(fill="x", pady=(2, 8))
+
+        # 常用观演人勾选 + 自动联动张数
+        v_head = tk.Frame(body, bg=T.CARD)
+        v_head.pack(fill="x")
+        tk.Label(v_head, text="观演人（勾选自动同步张数）", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(
             side="left"
         )
-        tk.Radiobutton(
-            row_opt, text="不需要选座", variable=self._vars["seat_mode"], value="no_seat",
-            bg=T.CARD, fg=T.TEXT, selectcolor=T.CARD, font=(T.FONT_FAMILY, T.SIZE_SMALL),
-        ).pack(side="left", padx=(8, 4))
-        tk.Radiobutton(
-            row_opt, text="人工选座", variable=self._vars["seat_mode"], value="manual",
-            bg=T.CARD, fg=T.TEXT, selectcolor=T.CARD, font=(T.FONT_FAMILY, T.SIZE_SMALL),
-        ).pack(side="left")
+        Pill(v_head, "+ 添加常用人", self._add_viewer_prompt, width=88, height=22, font_size=T.SIZE_TINY, master_bg=T.CARD).pack(
+            side="right"
+        )
+
+        saved_viewers = load_saved_viewers(self.store.directory)
+        current_viewers = split_items(defaults["viewers"])
+        viewer_pool = list(dict.fromkeys([*saved_viewers, *current_viewers]))
+        self._viewer_chips = ChipGroup(
+            body, viewer_pool, multi=True, ordered=False, max_cols=4,
+            on_change=self._on_viewers_pick, master_bg=T.CARD,
+        )
+        self._viewer_chips.set_selected(current_viewers)
+        self._viewer_chips.pack(fill="x", pady=(4, 2))
+        self._vars["viewers"] = tk.StringVar(value=defaults["viewers"])
+        self._make_entry(body, self._vars["viewers"]).pack(fill="x", pady=(2, 8))
+
+        # 购票张数 + 选座模式（SegmentControl）
+        row_qs = tk.Frame(body, bg=T.CARD)
+        row_qs.pack(fill="x", pady=(0, 8))
+        self._vars["quantity"] = tk.StringVar(value=str(defaults["quantity"]))
+        tk.Label(row_qs, text="张数", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(side="left")
+        self._qty_seg = SegmentControl(
+            row_qs, ["1", "2", "3", "4"], initial=str(defaults["quantity"]),
+            on_change=lambda v: self._vars["quantity"].set(v), master_bg=T.CARD,
+        )
+        self._qty_seg.pack(side="left", padx=(6, 14))
+
+        self._vars["seat_mode"] = tk.StringVar(value=str(defaults["seat_mode"]))
+        tk.Label(row_qs, text="选座", bg=T.CARD, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(side="left")
+        seat_init = "人工选座" if defaults["seat_mode"] == "manual" else "不需要选座"
+        self._seat_seg = SegmentControl(
+            row_qs, ["不需要选座", "人工选座"], initial=seat_init,
+            on_change=lambda v: self._vars["seat_mode"].set("manual" if v == "人工选座" else "no_seat"),
+            master_bg=T.CARD,
+        )
+        self._seat_seg.pack(side="left", padx=(6, 0))
 
         self._vars["fallback"] = tk.BooleanVar(value=bool(defaults["fallback"]))
         tk.Checkbutton(
@@ -157,7 +245,7 @@ class ShowEditorDialog(tk.Toplevel):
             variable=self._vars["fallback"],
             bg=T.CARD, activebackground=T.CARD, fg=T.TEXT_MUTED, selectcolor=T.CARD,
             font=(T.FONT_FAMILY, T.SIZE_SMALL), bd=0, highlightthickness=0,
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(0, 8))
 
         # 可折叠高级策略区
         self._adv_toggle = tk.Label(
@@ -189,20 +277,135 @@ class ShowEditorDialog(tk.Toplevel):
             self._adv_frame, text="启动时尝试拉起 scrcpy 投屏", variable=self._vars["launch_scrcpy"],
             bg=T.CARD_MUTED, fg=T.TEXT_MUTED, selectcolor=T.CARD_MUTED, font=(T.FONT_FAMILY, T.SIZE_TINY),
         ).pack(anchor="w")
-        self._add_entry(self._adv_frame, "serial", "指定设备序列号（留空用默认 USB 设备）", str(defaults["serial"]), bg=T.CARD_MUTED)
+        self._add_entry(self._adv_frame, "serial", "指定设备序列号（留空用默认设备）", str(defaults["serial"]), bg=T.CARD_MUTED)
 
         # 底部错误提示 + 按钮
         self._error_label = tk.Label(
             self, text="", bg=T.BG, fg=T.ERROR,
-            font=(T.FONT_FAMILY, T.SIZE_SMALL), justify="left", wraplength=480,
+            font=(T.FONT_FAMILY, T.SIZE_SMALL), justify="left", wraplength=520,
         )
         self._error_label.pack(fill="x", padx=T.PAD, pady=(6, 0))
 
         foot = tk.Frame(self, bg=T.BG)
         foot.pack(fill="x", padx=T.PAD, pady=T.PAD)
-        Pill(foot, "保存", self.save, primary=True, width=88, height=30).pack(side="right")
-        Pill(foot, "取消", self.destroy, width=76, height=30).pack(side="right", padx=(0, 8))
+        Pill(foot, "保存", self.save, primary=True, width=88, height=30, master_bg=T.BG).pack(side="right")
+        Pill(foot, "取消", self.destroy, width=76, height=30, master_bg=T.BG).pack(side="right", padx=(0, 8))
 
+    # ---------------------------------------------------------- 快捷点选联动
+    def _on_show_name_change(self) -> None:
+        if self._keyword_touched:
+            return
+        kw = extract_keyword(str(self._vars["show_name"].get()))
+        self._vars["keyword"].set(kw)
+        self._keyword_touched = False
+
+    def _on_keyword_edit(self) -> None:
+        if str(self._vars["keyword"].get()).strip():
+            self._keyword_touched = True
+
+    def _on_day_pick(self, picked: list[str]) -> None:
+        if not picked:
+            return
+        mapping = {"今天": 0, "明天": 1, "后天": 2}
+        self._selected_day_offset = mapping.get(picked[0], 1)
+        self._apply_quick_sale_time()
+
+    def _on_time_pick(self, picked: list[str]) -> None:
+        if not picked:
+            return
+        self._selected_hm = picked[0]
+        self._apply_quick_sale_time()
+
+    def _apply_quick_sale_time(self) -> None:
+        h, m = (int(x) for x in self._selected_hm.split(":"))
+        dt = (datetime.now(tz=sale_timezone()) + timedelta(days=self._selected_day_offset)).replace(
+            hour=h, minute=m, second=0, microsecond=0
+        )
+        self._vars["sale_time"].set(dt.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _on_sessions_pick(self, picked: list[str]) -> None:
+        self._vars["sessions"].set(", ".join(picked))
+
+    def _on_prices_pick(self, picked: list[str]) -> None:
+        self._vars["prices"].set(", ".join(picked))
+
+    def _on_viewers_pick(self, picked: list[str]) -> None:
+        self._vars["viewers"].set(", ".join(picked))
+        if 1 <= len(picked) <= 4:
+            q = str(len(picked))
+            self._vars["quantity"].set(q)
+            self._qty_seg.select(q, notify=False)
+
+    def _add_viewer_prompt(self) -> None:
+        name = simpledialog.askstring("添加常用观演人", "输入观演人姓名（与 App 实名一致）：", parent=self)
+        if not name or not name.strip():
+            return
+        cleaned = name.strip()
+        pool = add_saved_viewers([cleaned], self.store.directory)
+        selected = self._viewer_chips.selected
+        if cleaned not in selected:
+            selected.append(cleaned)
+        self._viewer_chips.set_items(pool, selected=selected)
+        self._on_viewers_pick(selected)
+
+    # ---------------------------------------------------------- 一键抓取手机当前页
+    def capture_current_page(self) -> None:
+        self._btn_capture.set_enabled(False)
+        self._capture_hint.configure(text="正在读取手机页面…", fg=T.TEXT_MUTED)
+        serial = str(self._vars["serial"].get()).strip()
+
+        def _worker() -> None:
+            try:
+                page = capture_from_device(serial)
+                self.after(0, lambda: self._on_capture_ok(page))
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): self._on_capture_err(e))
+
+        threading.Thread(target=_worker, name="capture-page", daemon=True).start()
+
+    def _on_capture_ok(self, page: ExtractedPage) -> None:
+        self._btn_capture.set_enabled(True)
+        self.apply_extracted_page(page)
+        hits = []
+        if page.show_name:
+            hits.append("演出名")
+        if page.sale_time:
+            hits.append("开票时间")
+        if page.sessions:
+            hits.append(f"{len(page.sessions)}个场次")
+        if page.prices:
+            hits.append(f"{len(page.prices)}个票档")
+        if page.viewers:
+            hits.append(f"{len(page.viewers)}位观演人")
+        msg = ("已识别：" + "、".join(hits)) if hits else "已读取页面，未识别到场次/票档（可先点开购票页再读一次）"
+        self._capture_hint.configure(text=msg, fg=T.OK if hits else T.WARN)
+
+    def _on_capture_err(self, err: str) -> None:
+        self._btn_capture.set_enabled(True)
+        self._capture_hint.configure(text=f"读取失败：{err}", fg=T.ERROR)
+
+    def apply_extracted_page(self, page: ExtractedPage) -> None:
+        """把识别结果回填到表单与候选胶囊。"""
+        if page.platform and page.platform in self._platform_rev:
+            self._platform_select.set_options(list(self._platform_map.keys()), self._platform_rev[page.platform])
+        if page.show_name:
+            self._vars["show_name"].set(page.show_name)
+        if page.keyword:
+            self._vars["keyword"].set(page.keyword)
+            self._keyword_touched = True
+        if page.sale_time:
+            self._vars["sale_time"].set(page.sale_time)
+        if page.sessions:
+            self._session_chips.set_items(page.sessions, selected=[page.sessions[0]])
+            self._vars["sessions"].set(page.sessions[0])
+        if page.prices:
+            self._price_chips.set_items(page.prices, selected=[page.prices[0]])
+            self._vars["prices"].set(page.prices[0])
+        if page.viewers:
+            pool = add_saved_viewers(page.viewers, self.store.directory)
+            self._viewer_chips.set_items(pool, selected=self._viewer_chips.selected)
+
+    # ---------------------------------------------------------- 通用辅助
     def _add_label(self, parent, text: str, *, bg: str = T.CARD) -> None:
         tk.Label(parent, text=text, bg=bg, fg=T.TEXT_MUTED, font=(T.FONT_FAMILY, T.SIZE_SMALL)).pack(anchor="w")
 
