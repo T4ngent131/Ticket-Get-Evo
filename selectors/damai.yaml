@@ -3,7 +3,7 @@
 # 场次/票档/观演人等动态文字不写在这里，走 Driver.click_text(文字)。
 # 抓取方法见 README「抓控件并回填 selectors」：真机停在目标页 → python tools/dump_ui.py → 回填 resource_id → 删掉 TODO。
 # 回填完一页后在这里记一行： # verified: 2026-xx-xx 详情页 @机型/安卓版本
-# verified: 2026-12-02 详情页+选票页 @V1914A/cn.damai
+# verified: 2026-12-02 详情页+选票页+确认购买页 @V1914A/cn.damai
 buy_button:            # 详情页「立即购票/立即预订/特惠购票」按钮，开售前可能是「开售提醒」
   resource_id: ""      # 底部容器为 cn.damai:id/trade_project_detail_purchase_status_bar_container_fl（内含自绘文字，走 text + OCR 兜底）
   texts: ["立即购票", "特惠购票", "立即预订", "立即购买", "选座购票"]
@@ -23,7 +23,7 @@ viewer_section_markers:  # 出现任一 = 当前页存在观演人选择区（si
   texts: ["选择观演人", "观演人", "实名观演人", "添加观演人"]
 submit_order_button:   # 订单页「提交订单/立即支付」上一步的提交按钮（不是付款按钮）
   resource_id: ""
-  texts: ["提交订单", "确认订单"]
+  texts: ["立即提交", "提交订单", "确认订单"]
 payment_page_markers:  # 出现任一 = 已到付款页 = 成功，脚本立即停
   texts: ["立即支付", "确认付款", "支付剩余时间"]
 slider_markers:        # 出现任一 = 滑块/验证，转人工
