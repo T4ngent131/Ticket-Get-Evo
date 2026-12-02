@@ -121,6 +121,7 @@ class Driver:
         self._enable_ocr_fallback = enable_ocr_fallback
         self._ocr_finder = ocr_finder
         self._ocr_cache: tuple[float, list] | None = None
+        self.last_ocr_point: tuple[int, int] | None = None
 
     # ------------------------------------------------------------ 单帧快照
     @contextmanager
@@ -238,6 +239,7 @@ class Driver:
                     if hit_cached is not None:
                         cx, cy, matched = hit_cached
                         if click_fn(cx, cy):
+                            self.last_ocr_point = (cx, cy)
                             self.invalidate_frame()
                             if self.logger is not None:
                                 self.logger.info("OCR 缓存命中「%s」并点击 (%d, %d)", matched, cx, cy)
@@ -252,7 +254,7 @@ class Driver:
                 w, h = img.size
                 offset_y = int(h * 0.18)
                 crop_img = img.crop((0, offset_y, w, int(h * 0.78)))
-                res = recognize_image(crop_img, crop_top_ratio=0.0, min_confidence=0.45, max_side=820)
+                res = recognize_image(crop_img, crop_top_ratio=0.0, min_confidence=0.45, max_side=680)
                 mapped_boxes = [
                     OcrBox(b.text, b.x1, b.y1 + offset_y, b.x2, b.y2 + offset_y, b.confidence, b.source)
                     for b in res.boxes
@@ -273,6 +275,7 @@ class Driver:
                 return False, ""
             cx, cy, matched = hit
             if click_fn(cx, cy):
+                self.last_ocr_point = (cx, cy)
                 self.invalidate_frame()
                 if self.logger is not None:
                     self.logger.info("OCR 兜底命中「%s」并点击 (%d, %d)", matched, cx, cy)

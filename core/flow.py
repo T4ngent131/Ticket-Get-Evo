@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Callable
 
 from core.config_loader import ShowConfig, effective_retry_ms
 from core.logger import log_result
+from core.paths import writable_root
 from core.errors import PrecheckError, RiskControlError, SoldOutError, TakeoverRequired
 from core.flow_hooks import BaseFlowHooks, build_hooks
 from core.takeover import beep as default_beep
@@ -32,7 +36,7 @@ def _exists_selectable(driver, text: str) -> bool:
     except TypeError:
         return bool(driver.exists_text(text))
 MAX_SESSION_RETRY = 5
-SUBMIT_SETTLE_S = 1.0
+SUBMIT_SETTLE_S = 2.2
 RISK_LIMIT = 3
 
 
@@ -109,6 +113,49 @@ class Flow:
         self._risk_seen: set[str] = set()
         self.retry_interval_ms = effective_retry_ms(cfg)
         self._cached_buy_point: tuple[int, int] | None = None
+        self._point_cache: dict[str, tuple[int, int]] = self._load_point_cache()
+
+    def _point_cache_path(self) -> Path:
+        base = os.environ.get("TICKETBOT_LOG_DIR", "").strip()
+        root = Path(base) if base else (writable_root() / "logs")
+        return root / "point_cache.json"
+
+    def _point_cache_key(self, kind: str, text: str) -> str:
+        show_name = getattr(getattr(self.cfg, "show", None), "name", "")
+        return f"{self.cfg.platform}|{show_name}|{kind}|{text}"
+
+    def _load_point_cache(self) -> dict[str, tuple[int, int]]:
+        try:
+            raw = json.loads(self._point_cache_path().read_text(encoding="utf-8"))
+            out: dict[str, tuple[int, int]] = {}
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, list) and len(v) == 2:
+                        out[str(k)] = (int(v[0]), int(v[1]))
+            return out
+        except Exception:
+            return {}
+
+    def _save_point_cache(self) -> None:
+        try:
+            path = self._point_cache_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {k: [v[0], v[1]] for k, v in self._point_cache.items()}
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _remember_ocr_point(self, kind: str, text: str) -> None:
+        pt = getattr(self.driver, "last_ocr_point", None)
+        if pt is not None:
+            self._point_cache[self._point_cache_key(kind, text)] = (int(pt[0]), int(pt[1]))
+            self._save_point_cache()
+
+    def _forget_point(self, kind: str, text: str) -> None:
+        key = self._point_cache_key(kind, text)
+        if key in self._point_cache:
+            self._point_cache.pop(key, None)
+            self._save_point_cache()
 
     def _prefetch_buy_point(self) -> None:
         locate_fn = getattr(self.driver, "locate_by_name", None)
@@ -257,28 +304,34 @@ class Flow:
             self.attempts = attempt
             self._risk_seen.clear()  # 进入新一轮尝试才允许风控计数 +1
             try:
-                with _driver_frame(self.driver):
-                    self._check_risk()
-                    takeover = detect_takeover(self.driver)
-                    if takeover == "payment":
-                        self._record(State.BUYING, start, True, "payment_page")
-                        return State.SUCCESS
-                    if takeover in ("slider", "seat"):
-                        self._takeover(takeover, "BUYING 阶段检测到接管页面")
-                    not_started = self.driver.has_marker("not_started_markers")
-
-                if not_started:
-                    last_detail = "not_started"
-                else:
-                    if attempt == 1 and self._cached_buy_point is not None and callable(getattr(self.driver, "click_point", None)):
-                        result = self.driver.click_point(*self._cached_buy_point, label="cached_buy_point")
-                    else:
-                        result = self.driver.click_by_name("buy_button", timeout_ms=500)
+                if attempt == 1 and self._cached_buy_point is not None and callable(getattr(self.driver, "click_point", None)):
+                    # 首轮已有预热坐标时直接抢点，省去 ~450ms 的 pre-click XML 抓取
+                    result = self.driver.click_point(*self._cached_buy_point, label="cached_buy_point")
                     if not result.ok:
                         last_detail = result.detail or "buy_button_not_found"
                     else:
                         self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
                         last_detail = "clicked"
+                else:
+                    with _driver_frame(self.driver):
+                        self._check_risk()
+                        takeover = detect_takeover(self.driver)
+                        if takeover == "payment":
+                            self._record(State.BUYING, start, True, "payment_page")
+                            return State.SUCCESS
+                        if takeover in ("slider", "seat"):
+                            self._takeover(takeover, "BUYING 阶段检测到接管页面")
+                        not_started = self.driver.has_marker("not_started_markers")
+
+                    if not_started:
+                        last_detail = "not_started"
+                    else:
+                        result = self.driver.click_by_name("buy_button", timeout_ms=500)
+                        if not result.ok:
+                            last_detail = result.detail or "buy_button_not_found"
+                        else:
+                            self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
+                            last_detail = "clicked"
             except TakeoverRequired:
                 raise
             except RiskControlError:
@@ -342,24 +395,35 @@ class Flow:
         start = time.perf_counter()
         self._enter(State.SELECT_SESSION)
         interval = self._retry_interval_s()
+        click_pt_fn = getattr(self.driver, "click_point", None)
         for session in self._session_candidates():
             for try_index in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
-                if _exists_selectable(self.driver, session):
-                    result = self.driver.click_text(session, timeout_ms=500)
-                    if result.ok:
-                        self.logger.info("已选场次：%s", session)
-                        self._record(State.SELECT_SESSION, start, True, f"session={session}")
-                        return State.SELECT_PRICE
-                    self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
-                else:
-                    # 大麦等自绘选票页 XML 中场次文字可能为空，若处于选票页直接尝试 click_text（触发 OCR 兜底）
-                    if self.driver.exists_by_name("session_option") or self.driver.exists_by_name("confirm_button"):
-                        result = self.driver.click_text(session, timeout_ms=0)
+                cached_pt = self._point_cache.get(self._point_cache_key("session", session)) if try_index == 0 else None
+                with _driver_frame(self.driver):
+                    selectable = _exists_selectable(self.driver, session)
+                    in_sku = selectable or self.driver.exists_by_name("session_option") or self.driver.exists_by_name("confirm_button")
+                    if selectable:
+                        result = self.driver.click_text(session, timeout_ms=500)
                         if result.ok:
                             self.logger.info("已选场次：%s", session)
                             self._record(State.SELECT_SESSION, start, True, f"session={session}")
                             return State.SELECT_PRICE
-                    self.logger.warning("场次「%s」不存在或已置灰", session)
+                        self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
+                    elif in_sku:
+                        if cached_pt is not None and callable(click_pt_fn):
+                            result = click_pt_fn(*cached_pt, label=f"cached_session:{session}")
+                        else:
+                            result = self.driver.click_text(session, timeout_ms=0)
+                            if result.ok:
+                                self._remember_ocr_point("session", session)
+                        if result.ok:
+                            self.logger.info("已选场次：%s", session)
+                            self._record(State.SELECT_SESSION, start, True, f"session={session}")
+                            return State.SELECT_PRICE
+                        self._forget_point("session", session)
+                        self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
+                    else:
+                        self.logger.warning("场次「%s」不存在或已置灰", session)
                 self._sleep(interval)
         self._record(State.SELECT_SESSION, start, False, "no_available_session")
         raise SoldOutError("所有候选场次均不可选（售罄/置灰），未找到可购票场次")
@@ -373,35 +437,45 @@ class Flow:
         prices = list(self.cfg.target.prices)
         tried = 0
         rounds = 1 if self.cfg.target.fallback else MAX_SESSION_RETRY
+        click_pt_fn = getattr(self.driver, "click_point", None)
         for attempt in range(rounds):
             if attempt > 0:
                 self.logger.warning("票档全部不可用，第 %d 次重试选票档", attempt + 1)
             for session_index, session in enumerate(sessions):
                 for price in prices:
                     tried += 1
+                    if attempt > 0:
+                        self._forget_point("price", price)
+                    cached_pt = self._point_cache.get(self._point_cache_key("price", price)) if attempt == 0 else None
                     with _driver_frame(self.driver):
                         selectable = _exists_selectable(self.driver, price)
-                        in_sku_page = self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
+                        in_sku_page = selectable or self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
                         sold_out_page = (not selectable) and (not in_sku_page) and self.driver.has_marker("sold_out_markers")
-                    if sold_out_page:
-                        self.logger.warning("票档「%s」售罄", price)
-                        continue
-                    if selectable:
-                        result = self.driver.click_text(price, timeout_ms=500)
-                        if result.ok:
-                            self.logger.info("已选票档：%s", price)
-                            self._record(State.SELECT_PRICE, start, True, f"price={price}")
-                            return self._after_price_selected()
-                        self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
-                    elif in_sku_page:
-                        result = self.driver.click_text(price, timeout_ms=0)
-                        if result.ok:
-                            self.logger.info("已选票档：%s", price)
-                            self._record(State.SELECT_PRICE, start, True, f"price={price}")
-                            return self._after_price_selected()
-                        self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
-                    else:
-                        self.logger.warning("票档「%s」不存在或不可选", price)
+                        if sold_out_page:
+                            self.logger.warning("票档「%s」售罄", price)
+                            continue
+                        if selectable:
+                            result = self.driver.click_text(price, timeout_ms=500)
+                            if result.ok:
+                                self.logger.info("已选票档：%s", price)
+                                self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                                return self._after_price_selected()
+                            self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
+                        elif in_sku_page:
+                            if cached_pt is not None and callable(click_pt_fn):
+                                result = click_pt_fn(*cached_pt, label=f"cached_price:{price}")
+                            else:
+                                result = self.driver.click_text(price, timeout_ms=0)
+                                if result.ok:
+                                    self._remember_ocr_point("price", price)
+                            if result.ok:
+                                self.logger.info("已选票档：%s", price)
+                                self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                                return self._after_price_selected()
+                            self._forget_point("price", price)
+                            self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
+                        else:
+                            self.logger.warning("票档「%s」不存在或不可选", price)
                     self._sleep(interval)
                 # 当前场次组合试满，fallback 时回退重挑下一场次
                 if self.cfg.target.fallback and session_index < len(sessions) - 1:
@@ -473,6 +547,9 @@ class Flow:
                 pass
             self._record(State.CONFIRM, start, False, result.detail or "confirm_not_found")
             self._takeover("viewer_confirm", "选票页确认按钮找不到，请人工确认订单页")
+        if self.hooks.profile == "standard":
+            self._record(State.CONFIRM, start, True, "confirmed")
+            return State.SELECT_VIEWER
         self._sleep(0.08)
         with _driver_frame(self.driver):
             if self.driver.has_marker("payment_page_markers"):
@@ -488,29 +565,36 @@ class Flow:
         return State.SELECT_VIEWER
 
     # ------------------------------------------------------------ 观演人
-    def _wait_viewer_page(self, timeout_s: float = 2.5) -> None:
+    def _wait_viewer_page(self, timeout_s: float = 2.5) -> str | None:
         """等待确认订单页渲染出观演人区或提交按钮（避免刚点确定就误判找不到观演人）。"""
         deadline = self._now() + timeout_s
         while True:
             with _driver_frame(self.driver):
+                if self.driver.has_marker("payment_page_markers"):
+                    return "payment"
+                if self.driver.has_marker("slider_markers"):
+                    return "slider"
                 if (
-                    self.driver.has_marker("payment_page_markers")
-                    or self.driver.has_marker("slider_markers")
-                    or self.driver.marker_hit("risk_markers")
+                    self.driver.marker_hit("risk_markers")
                     or self.driver.has_marker("viewer_section_markers")
                     or self.driver.selected_viewer_count() is not None
                     or any(self.driver.exists_text(n) for n in self.cfg.viewers if n)
                 ):
-                    return
+                    return None
             if self._now() >= deadline:
-                return
-            self._sleep(0.05)
+                return None
+            self._sleep(0.04)
 
     def _select_viewer(self) -> State:
         start = time.perf_counter()
         self._enter(State.SELECT_VIEWER)
         quantity = self.cfg.target.quantity
-        self._wait_viewer_page()
+        early = self._wait_viewer_page()
+        if early == "payment":
+            self._record(State.SELECT_VIEWER, start, True, "payment")
+            return State.SUCCESS
+        if early == "slider":
+            self._takeover("slider", "确认后出现验证")
 
         # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选
         count = self.driver.selected_viewer_count()
