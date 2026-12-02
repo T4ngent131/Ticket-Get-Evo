@@ -6,11 +6,85 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 
 from core.errors import DeviceError
+
+
+@dataclass(frozen=True)
+class AdbDeviceInfo:
+    """`adb devices -l` 解析出的单台设备信息。"""
+
+    serial: str
+    state: str
+    model: str = ""
+    product: str = ""
+
+    @property
+    def is_online(self) -> bool:
+        return self.state == "device"
+
+    @property
+    def clean_model(self) -> str:
+        return self.model.replace("_", " ").strip()
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.clean_model} ({self.serial})" if self.clean_model else self.serial
+
+    @property
+    def short_label(self) -> str:
+        if self.clean_model:
+            return self.clean_model[:14] + "…" if len(self.clean_model) > 14 else self.clean_model
+        return self.serial if len(self.serial) <= 14 else self.serial[:12] + "…"
+
+
+def parse_adb_devices_output(stdout: str) -> list[AdbDeviceInfo]:
+    """解析 `adb devices -l` 输出为设备列表。"""
+    devices: list[AdbDeviceInfo] = []
+    lines = [ln.strip() for ln in (stdout or "").splitlines()[1:] if ln.strip()]
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        model = ""
+        product = ""
+        for token in parts[2:]:
+            if token.startswith("model:"):
+                model = token.split(":", 1)[1]
+            elif token.startswith("product:"):
+                product = token.split(":", 1)[1]
+        devices.append(AdbDeviceInfo(serial=serial, state=state, model=model, product=product))
+    return devices
+
+
+def list_adb_devices(timeout: float = 2.0) -> list[AdbDeviceInfo]:
+    """调用 `adb devices -l` 获取当前连接设备列表（失败返回空列表）。"""
+    adb_exe = os.environ.get("ADBUTILS_ADB_PATH", "").strip() or shutil.which("adb") or "adb"
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform.startswith("win"):
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        res = subprocess.run([adb_exe, "devices", "-l"], **kwargs)
+    except Exception:
+        return []
+    if res.returncode != 0:
+        return []
+    return parse_adb_devices_output(res.stdout or "")
 
 
 def _pick_serial_from_list(serials: list[str]) -> str:

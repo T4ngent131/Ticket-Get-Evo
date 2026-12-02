@@ -58,11 +58,13 @@ class ShowEditorDialog(tk.Toplevel):
         initial_cfg: ShowConfig | None = None,
         existing_path: Path | None = None,
         on_saved: Callable[[ShowEntry], None] | None = None,
+        default_serial: str = "",
     ) -> None:
         super().__init__(master)
         self.store = store
         self.existing_path = existing_path
         self.on_saved = on_saved
+        self._default_serial = (default_serial or "").strip()
         self._advanced_open = False
         self._keyword_touched = bool(initial_cfg is not None)
         self._selected_day_offset = 1
@@ -380,7 +382,7 @@ class ShowEditorDialog(tk.Toplevel):
     def capture_current_page(self) -> None:
         self._btn_capture.set_enabled(False)
         self._capture_hint.configure(text="正在读取手机页面…", fg=T.TEXT_MUTED)
-        serial = str(self._vars["serial"].get()).strip()
+        serial = str(self._vars["serial"].get()).strip() or self._default_serial
 
         def _worker() -> None:
             try:

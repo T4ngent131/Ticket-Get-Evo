@@ -20,6 +20,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.config_loader import load_config
+from core.device import AdbDeviceInfo, list_adb_devices
 from core.errors import ConfigError
 from core.logger import setup_logger
 from core.paths import resolve_resource, writable_root
@@ -62,36 +63,31 @@ def open_path(target: Path) -> None:
         pass
 
 
+def format_device_badge(devices: list[AdbDeviceInfo], selected_serial: str = "") -> tuple[str, str]:
+    """根据当前在线设备列表与用户选择的序列号生成顶栏徽章状态与文案。"""
+    online = [d for d in devices if d.is_online]
+    unauth = [d for d in devices if d.state == "unauthorized"]
+    if selected_serial:
+        for dev in online:
+            if dev.serial == selected_serial:
+                return "connected", f"● {dev.short_label} ▾"
+        for dev in unauth:
+            if dev.serial == selected_serial:
+                return "unauthorized", f"● 待授权 ({selected_serial[:12]}) ▾"
+        return "disconnected", f"○ 设备离线 ({selected_serial[:12]}) ▾"
+
+    if len(online) == 1:
+        return "connected", f"● {online[0].short_label} ▾"
+    if len(online) > 1:
+        return "connected", f"● 已连 {len(online)} 台设备 ▾"
+    if unauth:
+        return "unauthorized", "● 手机待授权 USB 调试 ▾"
+    return "disconnected", "○ 未检测到设备 · 点此刷新 ▾"
+
+
 def probe_adb_devices() -> tuple[str, str]:
     """后台探测 ADB 设备连接状态，返回 (status, label)。"""
-    adb_exe = os.environ.get("ADBUTILS_ADB_PATH", "").strip() or shutil.which("adb") or "adb"
-    kwargs: dict = {
-        "capture_output": True,
-        "text": True,
-        "timeout": 2.0,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if sys.platform.startswith("win"):
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    try:
-        res = subprocess.run([adb_exe, "devices"], **kwargs)
-    except Exception:
-        return "disconnected", "○ 未检测到手机 · 点此刷新"
-    if res.returncode != 0:
-        return "disconnected", "○ 未检测到手机 · 点此刷新"
-    lines = [ln.strip() for ln in (res.stdout or "").splitlines()[1:] if ln.strip()]
-    for ln in lines:
-        parts = ln.split()
-        if len(parts) >= 2 and parts[1] == "device":
-            serial = parts[0]
-            short = serial if len(serial) <= 12 else serial[:10] + "…"
-            return "connected", f"● 已连设备 ({short})"
-    for ln in lines:
-        parts = ln.split()
-        if len(parts) >= 2 and parts[1] == "unauthorized":
-            return "unauthorized", "● 手机待授权 USB 调试"
-    return "disconnected", "○ 未检测到手机 · 点此刷新"
+    return format_device_badge(list_adb_devices())
 
 
 def discover_configs(config_dir: Path | None = None) -> list[Path]:
@@ -511,6 +507,9 @@ class MainWindow(tk.Tk):
         self._device_status = ("disconnected", "○ 检测设备中…")
         self._probing_device = False
         self._last_probe_at = 0.0
+        self.selected_serial = ""
+        self._adb_devices: list[AdbDeviceInfo] = []
+        self._device_popup: tk.Toplevel | None = None
         self._pending_update = None
 
         self._set_window_icon()
@@ -604,7 +603,7 @@ class MainWindow(tk.Tk):
         self.mode_switch.pack(side="right", padx=(10, 0))
         self.badge_device = Badge(right, "○ 检测设备中…", fg=T.TEXT_MUTED, bg=T.BG_ALT, master_bg=T.BG)
         self.badge_device.configure(cursor="hand2")
-        self.badge_device.bind("<Button-1>", lambda _e: self._trigger_device_probe())
+        self.badge_device.bind("<Button-1>", self._open_device_menu)
         self.badge_device.pack(side="right", padx=(8, 0))
         self.badge_mock = Badge(right, "演示模式", fg="#8A5A00", bg=T.WARN_BG, master_bg=T.BG)
         self.badge_status = Badge(right, "待机", fg=T.TEXT_MUTED, bg=T.BG_ALT, master_bg=T.BG)
@@ -872,11 +871,159 @@ class MainWindow(tk.Tk):
         self._last_probe_at = time.time()
 
         def _worker() -> None:
-            status, label = probe_adb_devices()
-            self._device_status = (status, label)
+            devices = list_adb_devices()
+            self._adb_devices = devices
+            self._device_status = format_device_badge(devices, self.selected_serial)
             self._probing_device = False
 
         threading.Thread(target=_worker, name="adb-probe", daemon=True).start()
+
+    def select_device(self, serial: str) -> None:
+        self._close_device_menu()
+        self.selected_serial = (serial or "").strip()
+        self._device_status = format_device_badge(self._adb_devices, self.selected_serial)
+        self._sync_device_badge()
+        if self.selected_serial:
+            self.set_footer(f"已切换目标设备：{self.selected_serial}")
+        else:
+            self.set_footer("已切换为自动选择设备")
+
+    def _close_device_menu(self) -> None:
+        popup = getattr(self, "_device_popup", None)
+        self._device_popup = None
+        if popup is not None:
+            try:
+                popup.grab_release()
+            except Exception:
+                pass
+            try:
+                if popup.winfo_exists():
+                    popup.destroy()
+            except Exception:
+                pass
+
+    def _open_device_menu(self, _event=None) -> None:
+        if self.mock:
+            self.set_footer("当前为演练模式，切换到「真机」后可选择设备")
+            return
+        if self._device_popup is not None:
+            self._close_device_menu()
+            return
+
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.configure(bg=T.BORDER_STRONG)
+        try:
+            popup.transient(self)
+        except Exception:
+            pass
+
+        inner = tk.Frame(popup, bg=T.CARD, padx=4, pady=6)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        tk.Label(
+            inner,
+            text="选择目标设备",
+            bg=T.CARD,
+            fg=T.TEXT_FAINT,
+            font=(T.FONT_FAMILY, T.SIZE_TINY),
+            anchor="w",
+            padx=10,
+            pady=2,
+        ).pack(fill="x")
+
+        def _add_row(text: str, *, selected: bool, on_click, fg: str = T.TEXT) -> None:
+            prefix = "✓ " if selected else "   "
+            row = tk.Label(
+                inner,
+                text=f"{prefix}{text}",
+                bg=T.CARD,
+                fg=fg,
+                anchor="w",
+                padx=10,
+                pady=6,
+                cursor="hand2",
+                font=(T.FONT_FAMILY, T.SIZE_SMALL, "bold" if selected else "normal"),
+            )
+            row.pack(fill="x")
+            row.bind("<Enter>", lambda _e, w=row: w.configure(bg=T.SURFACE_HOVER))
+            row.bind("<Leave>", lambda _e, w=row: w.configure(bg=T.CARD))
+            row.bind("<Button-1>", lambda _e: on_click())
+
+        _add_row("自动选择（默认）", selected=(self.selected_serial == ""), on_click=lambda: self.select_device(""))
+
+        online = [d for d in self._adb_devices if d.is_online]
+        unauth = [d for d in self._adb_devices if d.state == "unauthorized"]
+
+        if online:
+            for dev in online:
+                _add_row(
+                    dev.display_name,
+                    selected=(self.selected_serial == dev.serial),
+                    on_click=lambda s=dev.serial: self.select_device(s),
+                )
+        else:
+            tk.Label(
+                inner,
+                text="   未检测到在线设备（请确认已开启 USB 调试）",
+                bg=T.CARD,
+                fg=T.TEXT_FAINT,
+                font=(T.FONT_FAMILY, T.SIZE_TINY),
+                anchor="w",
+                padx=10,
+                pady=6,
+            ).pack(fill="x")
+
+        for dev in unauth:
+            tk.Label(
+                inner,
+                text=f"   ○ {dev.serial}（待授权 USB 调试）",
+                bg=T.CARD,
+                fg=T.WARN,
+                font=(T.FONT_FAMILY, T.SIZE_TINY),
+                anchor="w",
+                padx=10,
+                pady=4,
+            ).pack(fill="x")
+
+        tk.Frame(inner, bg=T.BG_ALT, height=1).pack(fill="x", padx=8, pady=4)
+
+        def _refresh() -> None:
+            self._close_device_menu()
+            self._trigger_device_probe(force=True)
+            self.set_footer("正在刷新已连设备…")
+
+        _add_row("↻ 刷新设备列表", selected=False, on_click=_refresh, fg=T.TEXT_MUTED)
+
+        popup.update_idletasks()
+        w = max(popup.winfo_reqwidth(), 230)
+        h = popup.winfo_reqheight()
+        x = self.badge_device.winfo_rootx() + self.badge_device.winfo_width() - w
+        y = self.badge_device.winfo_rooty() + self.badge_device.winfo_height() + 4
+        sw, sh = popup.winfo_screenwidth(), popup.winfo_screenheight()
+        x = max(8, min(x, sw - w - 8))
+        if y + h > sh - 24:
+            y = max(8, self.badge_device.winfo_rooty() - h - 4)
+        popup.geometry(f"{w}x{h}+{x}+{y}")
+
+        def _on_outside_click(ev) -> None:
+            if self._device_popup is None:
+                return
+            px1 = popup.winfo_rootx()
+            py1 = popup.winfo_rooty()
+            px2 = px1 + popup.winfo_width()
+            py2 = py1 + popup.winfo_height()
+            if not (px1 <= ev.x_root <= px2 and py1 <= ev.y_root <= py2):
+                self._close_device_menu()
+
+        popup.bind("<Escape>", lambda _e: self._close_device_menu())
+        popup.bind("<Button-1>", _on_outside_click)
+        self._device_popup = popup
+        try:
+            popup.grab_set()
+            popup.focus_set()
+        except Exception:
+            pass
 
     def _sync_device_badge(self) -> None:
         status, label = self._device_status
@@ -905,6 +1052,7 @@ class MainWindow(tk.Tk):
             self,
             self.store,
             on_saved=lambda entry: self._on_show_saved(entry),
+            default_serial=self.selected_serial,
         )
 
     def edit_show(self) -> None:
@@ -922,6 +1070,7 @@ class MainWindow(tk.Tk):
             initial_cfg=entry.cfg,
             existing_path=entry.path,
             on_saved=lambda updated: self._on_show_saved(updated),
+            default_serial=self.selected_serial,
         )
 
     def delete_show(self) -> None:
@@ -969,8 +1118,11 @@ class MainWindow(tk.Tk):
         logger.info("GUI 启动「%s」模式，场次「%s」", label, cfg.show.name)
         if self.mock:
             logger.info("演示模式：使用内置模拟设备，不会操作真手机")
+        elif self.selected_serial:
+            logger.info("已指定目标设备：%s", self.selected_serial)
 
         auto_leak = bool(getattr(self, "auto_leak_var", None) and self.auto_leak_var.get())
+        target_serial = self.selected_serial
 
         def target(stop_event, human_event):
             from core.runner import run_session
@@ -979,6 +1131,7 @@ class MainWindow(tk.Tk):
                 path, logger, mock=self.mock, mode=mode,
                 stop_event=stop_event, human_event=human_event,
                 auto_leak=auto_leak,
+                serial=target_serial,
             )
 
         self.state.logs.clear()

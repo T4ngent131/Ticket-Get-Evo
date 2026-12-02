@@ -480,6 +480,27 @@ class WindowTest(unittest.TestCase):
             self.assertLessEqual(rx + w, 1200, f"{name} 右越界: {rx + w}")
             self.assertLessEqual(ry + h, 780, f"{name} 下越界: {ry + h}")
 
+    def test_device_picker_selects_and_updates_badge(self) -> None:
+        from core.device import AdbDeviceInfo
+        from gui.app import format_device_badge
+
+        devs = [
+            AdbDeviceInfo(serial="127.0.0.1:16384", state="device", model="MuMu"),
+            AdbDeviceInfo(serial="RFC12345", state="device", model="Pixel_8"),
+        ]
+        status, label = format_device_badge(devs, "")
+        self.assertEqual(status, "connected")
+        self.assertIn("2 台设备", label)
+
+        self.window.mock = False
+        self.window._adb_devices = devs
+        self.window._open_device_menu()
+        self.assertIsNotNone(self.window._device_popup)
+        self.window.select_device("RFC12345")
+        self.assertIsNone(self.window._device_popup)
+        self.assertEqual(self.window.selected_serial, "RFC12345")
+        self.assertIn("Pixel 8", self.window.badge_device._text)
+
 
 if __name__ == "__main__":
     unittest.main()

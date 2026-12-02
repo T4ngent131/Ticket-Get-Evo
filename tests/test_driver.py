@@ -456,6 +456,25 @@ class DeviceSerialPickTest(unittest.TestCase):
         with self.assertRaises(DeviceError):
             _pick_serial_from_list(["PHY001", "PHY002"])
 
+    def test_parse_adb_devices_output(self) -> None:
+        from core.device import parse_adb_devices_output
+
+        raw = (
+            "List of devices attached\n"
+            "127.0.0.1:16384       device product:MuMu model:2211133C device:mumu\n"
+            "RFC12345678            device usb:1-2 product:XQ model:Pixel_8\n"
+            "UNAUTH999              unauthorized\n"
+            "\n"
+        )
+        devs = parse_adb_devices_output(raw)
+        self.assertEqual(len(devs), 3)
+        self.assertEqual(devs[0].serial, "127.0.0.1:16384")
+        self.assertTrue(devs[0].is_online)
+        self.assertEqual(devs[1].clean_model, "Pixel 8")
+        self.assertEqual(devs[1].display_name, "Pixel 8 (RFC12345678)")
+        self.assertFalse(devs[2].is_online)
+        self.assertEqual(devs[2].state, "unauthorized")
+
 
 if __name__ == "__main__":
     unittest.main()

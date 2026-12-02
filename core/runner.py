@@ -161,6 +161,7 @@ def run_session(
     auto_leak: bool = False,
     ask_leak_fn: Callable[[], bool] | None = None,
     ignore_sale_time: bool = False,
+    serial: str = "",
 ) -> int:
     """跑一次完整会话。
 
@@ -191,7 +192,7 @@ def run_session(
             return EXIT_PRECHECK
 
         phase("连接设备")
-        device = build_device(cfg, mock=mock, serial=cfg.device.serial)
+        device = build_device(cfg, mock=mock, serial=(serial or "").strip() or cfg.device.serial)
         driver = Driver(device, selectors, logger)
 
         phase("自检")
