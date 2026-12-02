@@ -476,5 +476,43 @@ class DeviceSerialPickTest(unittest.TestCase):
         self.assertEqual(devs[2].state, "unauthorized")
 
 
+class DriverOcrFallbackTest(unittest.TestCase):
+    """XML 找不到时走 OCR 坐标点击兜底；XML 命中时零开销不触发 OCR。"""
+
+    def test_ocr_fallback_runs_only_when_xml_misses(self) -> None:
+        selectors = make_selectors({"buy_button": Selector(name="buy_button", texts=("立即购票",))})
+
+        class OcrFakeDevice(FakeDevice):
+            def __init__(self, raw):
+                super().__init__(raw)
+                self.clicks: list[tuple[int, int]] = []
+                self.shots = 0
+
+            def screenshot_image(self):
+                self.shots += 1
+                return object()
+
+            def click_point(self, x: int, y: int) -> bool:
+                self.clicks.append((x, y))
+                return True
+
+        # 1. XML 命中时不触发 OCR
+        dev_hit = OcrFakeDevice(FakeRaw(available={"text=立即购票"}))
+        drv_hit = Driver(dev_hit, selectors, quiet_logger(), ocr_finder=lambda *a, **k: (100, 200, "立即购票"))
+        res_hit = drv_hit.click_by_name("buy_button", timeout_ms=0)
+        self.assertTrue(res_hit.ok)
+        self.assertEqual(dev_hit.shots, 0)
+        self.assertEqual(dev_hit.clicks, [])
+
+        # 2. XML 未命中时触发 OCR 坐标点击
+        dev_miss = OcrFakeDevice(FakeRaw(available=set()))
+        drv_miss = Driver(dev_miss, selectors, quiet_logger(), ocr_finder=lambda *a, **k: (540, 1800, "立即购票"))
+        res_miss = drv_miss.click_by_name("buy_button", timeout_ms=0)
+        self.assertTrue(res_miss.ok)
+        self.assertEqual(res_miss.detail, "ocr:立即购票")
+        self.assertEqual(dev_miss.shots, 1)
+        self.assertEqual(dev_miss.clicks, [(540, 1800)])
+
+
 if __name__ == "__main__":
     unittest.main()

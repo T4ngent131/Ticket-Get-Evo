@@ -407,7 +407,11 @@ class ShowEditorDialog(tk.Toplevel):
             hits.append(f"{len(page.prices)}个票档")
         if page.viewers:
             hits.append(f"{len(page.viewers)}位观演人")
-        msg = ("已识别：" + "、".join(hits)) if hits else "已读取页面，未识别到场次/票档（可先点开购票页再读一次）"
+        src_map = {"rapidocr": "RapidOCR", "winrt": "WinOCR", "XML": "XML"}
+        src_str = "+".join(src_map.get(s, s) for s in getattr(page, "sources", ()))
+        elapsed = getattr(page, "elapsed_ms", 0)
+        meta = f"（{src_str}，{elapsed / 1000.0:.1f}s）" if src_str and elapsed > 0 else ""
+        msg = (f"已识别{meta}：" + "、".join(hits)) if hits else "已读取页面，未识别到场次/票档（可先点开购票页再读一次）"
         self._capture_hint.configure(text=msg, fg=T.OK if hits else T.WARN)
 
     def _on_capture_err(self, err: str) -> None:

@@ -1,29 +1,52 @@
-"""手机当前页智能提取：从 uiautomator2 控件文本中识别平台、演出名、关键字、开票时间、场次、票档与观演人。"""
+"""手机当前页智能提取：融合 XML 控件树（过滤系统通知）与双引擎离线 OCR，高精度提取演出配置。"""
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from core.config_loader import sale_timezone
 from core.device import Device
+from core.ocr import OcrBox, merge_same_line_boxes, recognize_image
 from core.selectors import load_platform_registry
 
 _TIME_FULL_RE = re.compile(r"(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?")
-_TIME_SHORT_RE = re.compile(r"(\d{1,2})[月.-](\d{1,2})日?\s*(\d{1,2}):(\d{2})")
-_SESSION_RE = re.compile(r"(?:20\d{2}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[月.-]\d{1,2}日?|周[一二三四五六日天]).{0,10}\d{1,2}:\d{2}")
+_TIME_SHORT_RE = re.compile(r"(\d{1,2})[月./-](\d{1,2})日?\s*(\d{1,2}):(\d{2})")
+_TIME_REL_RE = re.compile(r"(今天|今日|明天|明日|后天)\s*(\d{1,2}):(\d{2})")
+_COUNTDOWN_RE = re.compile(r"(?:距开抢|距开售|倒计时|还有)\s*(?:(\d{1,2})\s*天\s*)?(\d{1,2})[:：时](\d{1,2})[:：分](\d{1,2})")
+_SESSION_RE = re.compile(r"(?:20\d{2}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[月./-]\d{1,2}日?|周[一二三四五六日天]).{0,10}\d{1,2}:\d{2}")
+_PRICE_RANGE_RE = re.compile(r"\d{2,5}\s*[-~—]\s*\d{2,5}")
 _PRICE_YUAN_RE = re.compile(r"(?:¥|￥)\s*(\d{2,5})|(\d{2,5})\s*元")
 _PRICE_TIER_RE = re.compile(r"^(?:看台|内场|VIP|SVIP|亲子|双人|早鸟|普通|学生|站席|坐席)?\s*[¥￥]?\s*(\d{3,4})\s*元?$", re.IGNORECASE)
 _CN_NAME_RE = re.compile(r"^[\u4e00-\u9fa5·]{2,4}$")
+
+_SALE_KEYWORDS = ("开抢", "开售", "开票", "预售")
+_SHOW_KEYWORDS = ("演唱会", "巡回", "巡演", "音乐节", "音乐会", "Live", "LIVE", "话剧", "舞台剧", "脱口秀", "专场", "歌剧", "演出", "站")
 
 _UI_NOISE = {
     "立即购票", "立即预订", "立即购买", "开售提醒", "提交订单", "确认订单",
     "确定", "确认", "取消", "返回", "首页", "刷新", "分享", "客服", "想看",
     "观演人", "选择观演人", "实名观演人", "添加观演人", "演出详情", "购票须知",
     "实名制购票", "电子票", "不支持退", "有条件退", "缺货登记", "暂时无票",
-    "正在充电", "信号满格", "已选", "未选", "默认", "编辑", "删除",
+    "正在充电", "信号满格", "已选", "未选", "默认", "编辑", "删除", "已预约", "去预约",
 }
+
+_NOISE_SUBSTRINGS = (
+    "WLAN", "信号满格", "正在充电", "http://", "https://", "通知：",
+    "系统通知", "官网通知", "应用商店", "电池电量", "开发模式", "USB 调试",
+    "人想看", "购票须知", "实名制", "不支持退", "有条件退", "满减", "优惠券",
+)
+
+_PLATFORM_TEXT_HINTS = (
+    ("大麦", "damai"),
+    ("猫眼", "maoyan"),
+    ("淘票票", "taopiaopiao"),
+    ("秀动", "showstart"),
+    ("票星球", "piaoxingqiu"),
+    ("纷玩岛", "binwandao"),
+)
 
 
 @dataclass
@@ -37,6 +60,10 @@ class ExtractedPage:
     sessions: list[str] = field(default_factory=list)
     prices: list[str] = field(default_factory=list)
     viewers: list[str] = field(default_factory=list)
+    sources: tuple[str, ...] = ()
+    ocr_engine: str = ""
+    elapsed_ms: int = 0
+    raw_count: int = 0
 
 
 def extract_keyword(title: str) -> str:
@@ -44,18 +71,16 @@ def extract_keyword(title: str) -> str:
     text = (title or "").strip()
     if not text:
         return ""
-    # 去掉开头的【城市】或 [城市] 标签
+    text = re.sub(r"^[^：:]{1,12}通知[：:]\s*", "", text)
     text = re.sub(r"^[【\[][^】\]]{1,10}[】\]]\s*", "", text)
-    # 按常见分隔符截断，取第一段核心词
-    part = re.split(r"[\s\-—–|｜/·(（【]+", text)[0].strip()
+    part = re.split(r"[\s\-—–|｜/·(（【「『《：:]+", text)[0].strip()
     if len(part) >= 2:
         return part[:8]
     return text[:8]
 
 
 def _parse_sale_time(texts: list[str], now: datetime) -> str:
-    # 优先匹配带「开抢/开售」提示的文本
-    ordered = sorted(texts, key=lambda t: (0 if any(k in t for k in ("开抢", "开售", "开票")) else 1))
+    ordered = sorted(texts, key=lambda t: (0 if any(k in t for k in _SALE_KEYWORDS) else 1))
     for text in ordered:
         m = _TIME_FULL_RE.search(text)
         if m:
@@ -64,13 +89,35 @@ def _parse_sale_time(texts: list[str], now: datetime) -> str:
                 return datetime(y, mo, d, h, mi, s).strftime("%Y-%m-%d %H:%M:%S")
             except ValueError:
                 continue
+
         m2 = _TIME_SHORT_RE.search(text)
-        if m2 and any(k in text for k in ("开抢", "开售", "开票", "预售")):
+        if m2 and any(k in text for k in _SALE_KEYWORDS):
             mo, d, h, mi = (int(x) for x in m2.groups())
             try:
-                return datetime(now.year, mo, d, h, mi, 0).strftime("%Y-%m-%d %H:%M:%S")
+                cand = datetime(now.year, mo, d, h, mi, 0, tzinfo=now.tzinfo)
+                if (now - cand).days > 30:
+                    cand = cand.replace(year=now.year + 1)
+                return cand.strftime("%Y-%m-%d %H:%M:%S")
             except ValueError:
                 continue
+
+        m3 = _TIME_REL_RE.search(text)
+        if m3 and any(k in text for k in _SALE_KEYWORDS):
+            day_word, h_s, mi_s = m3.groups()
+            offset = 0 if day_word in ("今天", "今日") else (1 if day_word in ("明天", "明日") else 2)
+            base = (now + timedelta(days=offset)).replace(hour=int(h_s), minute=int(mi_s), second=0, microsecond=0)
+            return base.strftime("%Y-%m-%d %H:%M:%S")
+
+    for text in texts:
+        m4 = _COUNTDOWN_RE.search(text)
+        if m4:
+            days = int(m4.group(1) or 0)
+            hrs, mins, secs = int(m4.group(2)), int(m4.group(3)), int(m4.group(4))
+            target = now + timedelta(days=days, hours=hrs, minutes=mins, seconds=secs)
+            # 整分对齐，避免毫秒误差
+            if target.second >= 30:
+                target = target + timedelta(minutes=1)
+            return target.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
     return ""
 
 
@@ -84,71 +131,124 @@ def _dedup_keep_order(items: list[str]) -> list[str]:
     return out
 
 
-def parse_page_texts(
-    texts: list[str],
-    *,
-    package_name: str = "",
-    now: datetime | None = None,
-) -> ExtractedPage:
-    """从页面可见文本列表解析演出信息（纯函数）。"""
-    ref_now = now or datetime.now(tz=sale_timezone())
-    cleaned = [t.strip() for t in texts if t and t.strip()]
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").strip())
 
-    platform_id: str | None = None
+
+def fuse_xml_and_ocr_boxes(xml_boxes: list[OcrBox], ocr_boxes: list[OcrBox]) -> list[OcrBox]:
+    """融合 XML 与 OCR 文本框：保留全部 XML 框，补充 XML 未覆盖到的 OCR 文本。"""
+    fused = list(xml_boxes)
+    xml_norms = [_norm(b.text) for b in xml_boxes if b.text.strip()]
+    for ob in ocr_boxes:
+        on = _norm(ob.text)
+        if not on:
+            continue
+        if any(on == xn or (len(on) >= 4 and on in xn) for xn in xml_norms):
+            continue
+        fused.append(ob)
+    return fused
+
+
+def _detect_platform(package_name: str, texts: list[str]) -> str | None:
     if package_name:
         try:
             for info in load_platform_registry():
                 if info.package and info.package == package_name:
-                    platform_id = info.id
-                    break
+                    return info.id
         except Exception:
             pass
+    joined = "\n".join(texts[:25])
+    for hint, pid in _PLATFORM_TEXT_HINTS:
+        if hint in joined:
+            return pid
+    return None
 
-    sale_time = _parse_sale_time(cleaned, ref_now)
+
+def _score_title(box: OcrBox, screen_height: int) -> int:
+    text = box.text.strip()
+    score = 0
+    if text.startswith(("【", "[")):
+        score += 40
+    if any(k in text for k in _SHOW_KEYWORDS):
+        score += 35
+    if screen_height > 0 and box.y1 < screen_height * 0.55:
+        score += 25
+    if box.height >= 36:
+        score += 15
+    if 8 <= len(text) <= 36:
+        score += 10
+    if any(k in text for k in ("体育场", "体育馆", "大剧院", "路", "号")) and not any(k in text for k in _SHOW_KEYWORDS):
+        score -= 30
+    return score
+
+
+def parse_page_boxes(
+    boxes: list[OcrBox],
+    *,
+    package_name: str = "",
+    screen_height: int = 0,
+    now: datetime | None = None,
+) -> ExtractedPage:
+    """从带坐标的文本框集合解析演出信息。"""
+    ref_now = now or datetime.now(tz=sale_timezone())
+    valid_boxes = [b for b in boxes if b.text and b.text.strip()]
+    merged_boxes = merge_same_line_boxes(valid_boxes)
+
+    # 同时保留合并行与原始框文本（按顺序去重）
+    all_boxes: list[OcrBox] = []
+    seen_texts: set[str] = set()
+    for b in merged_boxes + valid_boxes:
+        t = b.text.strip()
+        if t and t not in seen_texts:
+            seen_texts.add(t)
+            all_boxes.append(OcrBox(t, b.x1, b.y1, b.x2, b.y2, b.confidence, b.source))
+
+    all_texts = [b.text for b in all_boxes]
+    platform_id = _detect_platform(package_name, all_texts)
+    sale_time = _parse_sale_time(all_texts, ref_now)
 
     sessions: list[str] = []
     prices: list[str] = []
-    title_candidates: list[str] = []
-    viewer_context = any("观演人" in t or "身份证" in t for t in cleaned)
+    title_candidates: list[OcrBox] = []
+    viewer_context = any("观演人" in t or "身份证" in t for t in all_texts)
     viewers: list[str] = []
 
-    for text in cleaned:
+    for box in all_boxes:
+        text = box.text
         if text in _UI_NOISE or len(text) <= 1:
             continue
-        if any(noise in text for noise in ("WLAN", "信号满格", "正在充电", "上午", "下午", "http://", "https://")):
+        if any(noise in text for noise in _NOISE_SUBSTRINGS):
             continue
 
-        # 场次候选
-        if _SESSION_RE.search(text) and not any(k in text for k in ("开抢", "开售", "开票")) and len(text) <= 40:
+        if _SESSION_RE.search(text) and not any(k in text for k in _SALE_KEYWORDS) and len(text) <= 42:
             sessions.append(text)
             continue
 
-        # 票档候选
-        m_tier = _PRICE_TIER_RE.match(text)
-        if m_tier:
-            prices.append(text)
-            continue
-        m_yuan = _PRICE_YUAN_RE.search(text)
-        if m_yuan and len(text) <= 18 and not any(k in text for k in ("起", "优惠", "满减")):
-            prices.append(text)
-            continue
+        if not _PRICE_RANGE_RE.search(text):
+            m_tier = _PRICE_TIER_RE.match(text)
+            if m_tier:
+                val = int(m_tier.group(1))
+                if 50 <= val <= 20000:
+                    prices.append(text)
+                continue
+            m_yuan = _PRICE_YUAN_RE.search(text)
+            if m_yuan and len(text) <= 18 and not any(k in text for k in ("起", "优惠", "满减", "立减")):
+                val = int(m_yuan.group(1) or m_yuan.group(2))
+                if 50 <= val <= 20000:
+                    prices.append(text)
+                continue
 
-        # 观演人候选（仅在观演人上下文中提取 2~4 字中文姓名）
         if viewer_context and _CN_NAME_RE.match(text) and text not in _UI_NOISE:
             viewers.append(text)
             continue
 
-        # 演出标题候选：长度适中、含中文、非纯数字/时间
-        if 4 <= len(text) <= 45 and re.search(r"[\u4e00-\u9fa5]", text) and not any(
-            k in text for k in ("开抢", "开售", "开票", "市", "区", "体育场", "体育馆", "大剧院")
-        ):
-            title_candidates.append(text)
+        if 4 <= len(text) <= 45 and re.search(r"[\u4e00-\u9fa5]", text) and not any(k in text for k in _SALE_KEYWORDS):
+            title_candidates.append(box)
 
     show_name = ""
     if title_candidates:
-        # 优先选带【城市】或最长且合理的标题
-        bracketed = [t for t in title_candidates if t.startswith(("【", "["))]
-        show_name = bracketed[0] if bracketed else max(title_candidates, key=len)
+        best = max(title_candidates, key=lambda b: (_score_title(b, screen_height), len(b.text)))
+        show_name = best.text
 
     keyword = extract_keyword(show_name) if show_name else ""
 
@@ -160,17 +260,45 @@ def parse_page_texts(
         sessions=_dedup_keep_order(sessions)[:8],
         prices=_dedup_keep_order(prices)[:10],
         viewers=_dedup_keep_order(viewers)[:8],
+        raw_count=len(valid_boxes),
     )
 
 
-def capture_from_device(serial: str = "") -> ExtractedPage:
-    """连接当前在线手机/模拟器并提取页面信息。"""
+def parse_page_texts(
+    texts: list[str],
+    *,
+    package_name: str = "",
+    now: datetime | None = None,
+) -> ExtractedPage:
+    """从页面可见文本列表解析演出信息（兼容旧调用方）。"""
+    boxes = [OcrBox(text=t.strip(), x1=0, y1=i * 40, x2=400, y2=i * 40 + 32, source="xml") for i, t in enumerate(texts) if t and t.strip()]
+    return parse_page_boxes(boxes, package_name=package_name, now=now)
+
+
+def capture_from_device(serial: str = "", *, use_ocr: bool = True) -> ExtractedPage:
+    """连接当前在线手机/模拟器，融合 XML 控件树与截图 OCR 提取页面信息。"""
+    t0 = time.perf_counter()
     dev = Device(serial)
     dev.connect()
-    pkg = ""
-    try:
-        pkg = str(dev.raw.info.get("currentPackageName") or "")
-    except Exception:
-        pass
-    texts = dev.current_texts()
-    return parse_page_texts(texts, package_name=pkg)
+
+    pkg, (_w, h), xml_boxes = dev.dump_ui_boxes(exclude_system_ui=True)
+    sources: list[str] = ["XML"] if xml_boxes else []
+    ocr_engine = ""
+    fused = list(xml_boxes)
+
+    if use_ocr:
+        try:
+            img = dev.screenshot_image()
+            ocr_res = recognize_image(img, crop_top_ratio=0.045, min_confidence=0.45)
+            ocr_engine = ocr_res.engine
+            if ocr_res.boxes:
+                fused = fuse_xml_and_ocr_boxes(xml_boxes, ocr_res.boxes)
+                sources.append(ocr_res.engine)
+        except Exception:
+            pass
+
+    page = parse_page_boxes(fused, package_name=pkg, screen_height=h)
+    page.sources = tuple(sources)
+    page.ocr_engine = ocr_engine
+    page.elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    return page

@@ -54,20 +54,31 @@ HIDDEN_IMPORTS = [
     "tkinter.font",
     "tkinter.filedialog",
     "tkinter.messagebox",
+    "rapidocr_onnxruntime",
+    "onnxruntime",
+    "cv2",
+    "numpy",
+    "pyclipper",
+    "shapely",
 ]
 
 COLLECT_DATA = [
     "uiautomator2",
     "adbutils",
     "tzdata",
+    "rapidocr_onnxruntime",
+]
+
+COLLECT_BINARIES = [
+    "onnxruntime",
 ]
 
 # 明确排除的重型/无关模块，减小体积。
 # 注意：不要排除 email / http / html / xmlrpc —— urllib.parse、urllib.request
 # 这些标准库会间接 import 它们，排除后运行期会 ModuleNotFoundError。
-# 也不要排除 PIL —— uiautomator2 导入强依赖 PIL。
+# 也不要排除 PIL / numpy / cv2 —— uiautomator2 依赖 PIL，rapidocr-onnxruntime 依赖 numpy/cv2。
 EXCLUDES = [
-    "numpy", "pandas", "matplotlib", "scipy", "cv2",
+    "pandas", "matplotlib", "scipy",
     "unittest", "pydoc", "doctest", "test", "tests",
     "pdb", "setuptools", "pip", "wheel",
 ]
@@ -172,6 +183,8 @@ def build(onefile: bool, clean: bool, *, console: bool = False, with_adb: bool =
         args += ["--add-data", f"{ROOT / source}{sep}{target}"]
     for pkg in COLLECT_DATA:
         args += ["--collect-data", pkg]
+    for pkg in COLLECT_BINARIES:
+        args += ["--collect-binaries", pkg]
     for module in HIDDEN_IMPORTS:
         args += ["--hidden-import", module]
     for module in EXCLUDES:

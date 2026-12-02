@@ -7,7 +7,8 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from core.page_extractor import extract_keyword, parse_page_texts
+from core.ocr import OcrBox
+from core.page_extractor import extract_keyword, fuse_xml_and_ocr_boxes, parse_page_boxes, parse_page_texts
 from core.show_store import add_saved_viewers, load_saved_viewers
 
 
@@ -50,6 +51,28 @@ class PageExtractorTest(unittest.TestCase):
             merged = add_saved_viewers(["张三", "李四", "张三"], shows_dir)
             self.assertEqual(merged, ["张三", "李四"])
             self.assertEqual(load_saved_viewers(shows_dir), ["张三", "李四"])
+
+    def test_filters_system_notifications_and_fuses_split_ocr_boxes(self) -> None:
+        xml_boxes = [
+            OcrBox("日历通知：【北京】误导通知", 0, 10, 500, 50, source="xml"),
+            OcrBox("vivo 官网通知：发现新版本", 0, 60, 500, 100, source="xml"),
+            OcrBox("大麦", 20, 120, 100, 150, source="xml"),
+        ]
+        ocr_boxes = [
+            OcrBox("【北京】单依纯「纯妹妹2.0」2026演唱会-北京站", 24, 220, 960, 290, source="rapidocr"),
+            OcrBox("明天", 24, 340, 90, 376, source="rapidocr"),
+            OcrBox("13:18", 96, 340, 175, 376, source="rapidocr"),
+            OcrBox("开抢", 182, 340, 240, 376, source="rapidocr"),
+            OcrBox("¥", 24, 520, 44, 556, source="rapidocr"),
+            OcrBox("680", 48, 520, 110, 556, source="rapidocr"),
+        ]
+        fused = fuse_xml_and_ocr_boxes(xml_boxes, ocr_boxes)
+        page = parse_page_boxes(fused, package_name="com.tencent.mm", screen_height=2400, now=datetime(2026, 12, 2, 10, 0, 0))
+        self.assertEqual(page.platform, "damai")
+        self.assertEqual(page.show_name, "【北京】单依纯「纯妹妹2.0」2026演唱会-北京站")
+        self.assertEqual(page.keyword, "单依纯")
+        self.assertEqual(page.sale_time, "2026-12-03 13:18:00")
+        self.assertIn("¥680", page.prices)
 
 
 if __name__ == "__main__":

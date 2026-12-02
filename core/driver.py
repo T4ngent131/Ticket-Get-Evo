@@ -101,7 +101,15 @@ class Driver:
 
     QUICK_WAIT_MS = 120
 
-    def __init__(self, device: Device, selectors: Selectors, logger) -> None:
+    def __init__(
+        self,
+        device: Device,
+        selectors: Selectors,
+        logger,
+        *,
+        enable_ocr_fallback: bool = True,
+        ocr_finder: Callable[..., tuple[int, int, str] | None] | None = None,
+    ) -> None:
         self.device = device
         self.selectors = selectors
         self.logger = logger
@@ -110,6 +118,8 @@ class Driver:
         self._frame_depth = 0
         self._frame_snapshot: PageSnapshot | None = None
         self._frame_tried = False
+        self._enable_ocr_fallback = enable_ocr_fallback
+        self._ocr_finder = ocr_finder
 
     # ------------------------------------------------------------ 单帧快照
     @contextmanager
@@ -201,6 +211,34 @@ class Driver:
         except Exception:
             return False
 
+    def _ocr_click_candidates(self, texts: list[str], *, exact: bool) -> tuple[bool, str]:
+        """XML 找不到控件时的 OCR 坐标点击兜底（正常命中 XML 时零开销）。"""
+        if not self._enable_ocr_fallback or not texts:
+            return False, ""
+        shot_fn = getattr(self.device, "screenshot_image", None)
+        click_fn = getattr(self.device, "click_point", None)
+        if not callable(shot_fn) or not callable(click_fn):
+            return False, ""
+        try:
+            img = shot_fn()
+            finder = self._ocr_finder
+            if finder is None:
+                from core.ocr import find_text_center
+
+                finder = find_text_center
+            hit = finder(img, texts, exact=exact)
+            if not hit:
+                return False, ""
+            cx, cy, matched = hit
+            if click_fn(cx, cy):
+                self.invalidate_frame()
+                if self.logger is not None:
+                    self.logger.info("OCR 兜底命中「%s」并点击 (%d, %d)", matched, cx, cy)
+                return True, f"ocr:{matched}"
+        except Exception:
+            return False, ""
+        return False, ""
+
     @staticmethod
     def _elapsed(start: float) -> int:
         return int((time.perf_counter() - start) * 1000)
@@ -223,6 +261,10 @@ class Driver:
             return StepResult(False, self._elapsed(start), "empty_selector")
         obj, matched = self._find(attempts, timeout_ms)
         if obj is None:
+            selector = self.selectors.get(name)
+            ok, ocr_detail = self._ocr_click_candidates(list(selector.texts), exact=False)
+            if ok:
+                return StepResult(True, self._elapsed(start), ocr_detail)
             return StepResult(False, self._elapsed(start), "not_found")
         if not self._click_obj(obj):
             return StepResult(False, self._elapsed(start), "click_failed")
@@ -240,6 +282,9 @@ class Driver:
         attempts = [{"text": text}, {"textMatches": _exact_regex(text)}]
         obj, matched = self._find(attempts, timeout_ms)
         if obj is None:
+            ok, ocr_detail = self._ocr_click_candidates([text], exact=True)
+            if ok:
+                return StepResult(True, self._elapsed(start), ocr_detail)
             return StepResult(False, self._elapsed(start), "not_found")
         if not self._click_obj(obj):
             return StepResult(False, self._elapsed(start), "click_failed")

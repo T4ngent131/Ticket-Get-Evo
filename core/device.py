@@ -267,3 +267,107 @@ class Device:
     def sleep(self, seconds: float) -> None:
         """在设备对象上睡一小会儿（便于测试替换）。"""
         time.sleep(seconds)
+
+    # ------------------------------------------------------------------ OCR 辅助
+    def screenshot_image(self):
+        """截取当前屏幕并返回 PIL.Image 对象。"""
+        from PIL import Image
+
+        try:
+            img = self.raw.screenshot()
+            if isinstance(img, Image.Image):
+                return img
+        except Exception:
+            pass
+        import tempfile
+
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = tf.name
+            self.screenshot(tmp_path)
+            with Image.open(tmp_path) as opened:
+                return opened.copy()
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    def click_point(self, x: int, y: int) -> bool:
+        """按屏幕像素坐标点击一次。"""
+        try:
+            self.raw.click(int(x), int(y))
+            return True
+        except Exception:
+            return False
+
+    def dump_ui_boxes(self, *, exclude_system_ui: bool = True) -> tuple[str, tuple[int, int], list]:
+        """读取当前页 XML 节点坐标框，并过滤系统状态栏与通知栏干扰。"""
+        import re
+        from core.ocr import OcrBox
+
+        pkg = ""
+        try:
+            pkg = str(self.raw.info.get("currentPackageName") or "").strip()
+        except Exception:
+            pass
+
+        screen_w, screen_h = 0, 0
+        try:
+            size = self.raw.window_size()
+            if isinstance(size, (tuple, list)) and len(size) >= 2:
+                screen_w, screen_h = int(size[0]), int(size[1])
+        except Exception:
+            pass
+
+        try:
+            hierarchy = self.raw.dump_hierarchy(compressed=True)
+        except TypeError:
+            hierarchy = self.raw.dump_hierarchy()
+        except Exception as exc:
+            raise DeviceError(f"读取当前页控件树失败（{exc}）；设备可能已断开") from exc
+
+        try:
+            root = ET.fromstring(hierarchy)
+        except ET.ParseError as exc:
+            raise DeviceError(f"当前页控件树不是合法 XML：{exc}") from exc
+
+        bounds_re = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+        raw_items: list[tuple[str, OcrBox]] = []
+        max_x, max_y = screen_w, screen_h
+
+        for elem in root.iter():
+            node_pkg = (elem.get("package") or "").strip()
+            if exclude_system_ui and node_pkg == "com.android.systemui":
+                continue
+            m = bounds_re.match((elem.get("bounds") or "").strip())
+            if not m:
+                continue
+            x1, y1, x2, y2 = (int(v) for v in m.groups())
+            max_x = max(max_x, x2)
+            max_y = max(max_y, y2)
+            for attr in ("text", "content-desc"):
+                val = (elem.get(attr) or "").strip()
+                if val:
+                    raw_items.append(
+                        (
+                            node_pkg,
+                            OcrBox(text=val, x1=x1, y1=y1, x2=x2, y2=y2, confidence=1.0, source="xml"),
+                        )
+                    )
+
+        if screen_h <= 0:
+            screen_w, screen_h = max_x, max_y
+
+        has_pkg_nodes = bool(pkg) and any(npkg == pkg for npkg, _ in raw_items)
+        filtered: list[OcrBox] = []
+        status_y = int(screen_h * 0.045) if screen_h > 0 else 0
+        for npkg, box in raw_items:
+            if exclude_system_ui and status_y > 0 and box.y2 <= status_y:
+                continue
+            if exclude_system_ui and has_pkg_nodes and npkg and npkg != pkg:
+                continue
+            filtered.append(box)
+        return pkg, (screen_w, screen_h), filtered
