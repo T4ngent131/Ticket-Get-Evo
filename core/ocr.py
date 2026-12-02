@@ -327,7 +327,9 @@ def warmup_ocr() -> bool:
 
 
 def _norm_text(text: str) -> str:
-    return re.sub(r"\s+", "", (text or "").strip())
+    s = re.sub(r"\s+", "", (text or "").strip())
+    # 兼容详情页 2026.12.19 与选票页 2026-12-19 的日期分隔符差异
+    return re.sub(r"(\d)[./](\d)", r"\1-\2", s)
 
 
 def find_text_center(
@@ -357,11 +359,13 @@ def find_text_center(
         return None
 
     candidates = res.boxes + merge_same_line_boxes(res.boxes)
-    # 1. 精确匹配优先
+    # 1. 精确匹配优先（同时兼容末尾粘连「预售/热卖」标签）
     for target in cleaned:
         tn = _norm_text(target)
         for box in candidates:
-            if _norm_text(box.text) == tn:
+            bn = _norm_text(box.text)
+            bn_clean = re.sub(r"(?:预售|热卖)$", "", bn)
+            if bn == tn or bn_clean == tn:
                 return box.cx, box.cy + offset_y, box.text
 
     if exact:

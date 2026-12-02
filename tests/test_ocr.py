@@ -53,6 +53,11 @@ class OcrTest(unittest.TestCase):
         self.assertGreater(cx, 20)
         self.assertGreater(cy, 150)
 
+    def test_norm_text_matches_dot_and_dash_dates_with_presale_tag(self) -> None:
+        from core.ocr import _norm_text
+
+        self.assertEqual(_norm_text("2026.12.19周六19:00"), _norm_text("2026-12-19 周六 19:00"))
+
 
 if __name__ == "__main__":
     unittest.main()
