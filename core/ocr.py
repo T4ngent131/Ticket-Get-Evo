@@ -164,8 +164,8 @@ def _run_rapidocr(image, *, crop_top_ratio: float, min_confidence: float) -> lis
 
     w, h = work.size
     scale = 1.0
-    if max(w, h) > 1600:
-        scale = 1600.0 / float(max(w, h))
+    if max(w, h) > 1280:
+        scale = 1280.0 / float(max(w, h))
         work = work.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
 
     res, _ = engine(np.array(work))
@@ -359,13 +359,15 @@ def find_text_center(
         return None
 
     candidates = res.boxes + merge_same_line_boxes(res.boxes)
-    # 1. 精确匹配优先（同时兼容末尾粘连「预售/热卖」标签）
+    # 1. 精确匹配优先（同时兼容末尾粘连「预售/热卖」及数字票档自带「元」字，如 "1088" 匹配 "1088元" 但不匹配 "1088元缺货登记"）
     for target in cleaned:
         tn = _norm_text(target)
+        tn_no_yuan = tn[:-1] if tn.endswith("元") and tn[:-1].isdigit() else tn
         for box in candidates:
             bn = _norm_text(box.text)
             bn_clean = re.sub(r"(?:预售|热卖)$", "", bn)
-            if bn == tn or bn_clean == tn:
+            bn_no_yuan = bn_clean[:-1] if bn_clean.endswith("元") and bn_clean[:-1].isdigit() else bn_clean
+            if bn == tn or bn_clean == tn or (tn_no_yuan.isdigit() and bn_no_yuan == tn_no_yuan):
                 return box.cx, box.cy + offset_y, box.text
 
     if exact:

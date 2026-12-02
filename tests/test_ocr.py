@@ -58,6 +58,24 @@ class OcrTest(unittest.TestCase):
 
         self.assertEqual(_norm_text("2026.12.19周六19:00"), _norm_text("2026-12-19 周六 19:00"))
 
+    def test_find_text_center_matches_numeric_price_with_yuan_without_stock_out(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+
+        font_path = Path(r"C:\Windows\Fonts\msyh.ttc")
+        if not font_path.is_file():
+            self.skipTest("缺少微软雅黑字体用于渲染测试图")
+
+        img = Image.new("RGB", (500, 180), (255, 255, 255))
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.truetype(str(font_path), 26)
+        draw.text((24, 30), "488元 缺货登记", fill=(120, 120, 120), font=font)
+        draw.text((24, 100), "1088元", fill=(20, 20, 20), font=font)
+
+        self.assertIsNone(find_text_center(img, ["488"], exact=True))
+        hit = find_text_center(img, ["1088"], exact=True)
+        self.assertIsNotNone(hit)
+        self.assertGreater(hit[1], 80)
+
 
 if __name__ == "__main__":
     unittest.main()
