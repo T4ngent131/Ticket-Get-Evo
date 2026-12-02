@@ -315,6 +315,25 @@ class Driver:
                         return cx, cy
             except Exception:
                 pass
+        if self._enable_ocr_fallback and selector.texts:
+            shot_fn = getattr(self.device, "screenshot_image", None)
+            if callable(shot_fn):
+                try:
+                    img = shot_fn()
+                    finder = self._ocr_finder
+                    if finder is None:
+                        from core.ocr import find_text_center
+
+                        finder = find_text_center
+                    bottom_ratio = 0.78 if name == "buy_button" else None
+                    try:
+                        hit = finder(img, list(selector.texts), exact=True, region_bottom_ratio=bottom_ratio)
+                    except TypeError:
+                        hit = finder(img, list(selector.texts), exact=True)
+                    if hit is not None:
+                        return int(hit[0]), int(hit[1])
+                except Exception:
+                    pass
         return None
 
     def click_by_name(self, name: str, timeout_ms: int = CLICK_TIMEOUT_MS) -> StepResult:

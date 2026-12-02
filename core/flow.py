@@ -158,12 +158,18 @@ class Flow:
             self._save_point_cache()
 
     def _prefetch_buy_point(self) -> None:
+        cached = self._point_cache.get(self._point_cache_key("buy", "buy_button"))
+        if cached is not None:
+            self._cached_buy_point = cached
+            return
         locate_fn = getattr(self.driver, "locate_by_name", None)
         if callable(locate_fn):
             try:
                 pt = locate_fn("buy_button")
                 if pt is not None:
-                    self._cached_buy_point = pt
+                    self._cached_buy_point = (int(pt[0]), int(pt[1]))
+                    self._point_cache[self._point_cache_key("buy", "buy_button")] = self._cached_buy_point
+                    self._save_point_cache()
             except Exception:
                 pass
 
@@ -330,6 +336,8 @@ class Flow:
                         if not result.ok:
                             last_detail = result.detail or "buy_button_not_found"
                         else:
+                            if "ocr" in (result.detail or ""):
+                                self._remember_ocr_point("buy", "buy_button")
                             self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
                             last_detail = "clicked"
             except TakeoverRequired:
@@ -350,6 +358,10 @@ class Flow:
             if next_state is not None:
                 self._record(State.BUYING, start, True, f"attempt={attempt} {last_detail}")
                 return next_state
+
+            if attempt == 1 and self._cached_buy_point is not None:
+                self._cached_buy_point = None
+                self._forget_point("buy", "buy_button")
 
             if self.driver.has_marker("sold_out_markers"):
                 self._record(State.BUYING, start, False, "sold_out")
