@@ -563,25 +563,29 @@ class Flow:
             self._record(State.SUBMIT, start, False, result.detail or "submit_not_found")
             self._takeover("viewer_confirm", "找不到提交订单按钮，请人工确认当前页面")
 
-        self._sleep(SUBMIT_SETTLE_S)
-        with _driver_frame(self.driver):
-            if self.driver.has_marker("payment_page_markers"):
-                self._record(State.SUBMIT, start, True, "payment_page")
-                return State.SUCCESS
-            if self.driver.has_marker("slider_markers"):
-                self._record(State.SUBMIT, start, False, "slider")
-                self._takeover("slider", "提交后出现滑块验证")
-            hit = self.driver.marker_hit("risk_markers")
-            if hit:
-                count_risk = self.bump_risk(str(hit))
-                if count_risk >= self.risk_limit:
-                    self._record(State.SUBMIT, start, False, "risk_stop")
-                    raise RiskControlError("风控保护停机：提交后命中风控提示 3 次", count_risk)
-                self._record(State.SUBMIT, start, False, f"risk:{hit}")
-                return self._buying()
-            if self.driver.has_marker("seat_page_markers"):
-                self._record(State.SUBMIT, start, False, "seat")
-                self._takeover("seat", "提交后出现选座页")
+        deadline = self._now() + SUBMIT_SETTLE_S
+        while True:
+            with _driver_frame(self.driver):
+                if self.driver.has_marker("payment_page_markers"):
+                    self._record(State.SUBMIT, start, True, "payment_page")
+                    return State.SUCCESS
+                if self.driver.has_marker("slider_markers"):
+                    self._record(State.SUBMIT, start, False, "slider")
+                    self._takeover("slider", "提交后出现滑块验证")
+                hit = self.driver.marker_hit("risk_markers")
+                if hit:
+                    count_risk = self.bump_risk(str(hit))
+                    if count_risk >= self.risk_limit:
+                        self._record(State.SUBMIT, start, False, "risk_stop")
+                        raise RiskControlError("风控保护停机：提交后连续命中风控提示 3 次", count_risk)
+                    self._record(State.SUBMIT, start, False, f"risk:{hit}")
+                    return self._buying()
+                if self.driver.has_marker("seat_page_markers"):
+                    self._record(State.SUBMIT, start, False, "seat")
+                    self._takeover("seat", "提交后出现选座页")
+            if self._now() >= deadline:
+                break
+            self._sleep(0.06)
 
         self.logger.warning("提交后未检测到付款页标记，交给人工确认")
         self._record(State.SUBMIT, start, True, "submitted_unknown")
