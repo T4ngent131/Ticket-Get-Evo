@@ -488,11 +488,36 @@ class Flow:
         return State.SELECT_VIEWER
 
     # ------------------------------------------------------------ 观演人
+    def _wait_viewer_page(self, timeout_s: float = 2.5) -> None:
+        """等待确认订单页渲染出观演人区或提交按钮（避免刚点确定就误判找不到观演人）。"""
+        deadline = self._now() + timeout_s
+        while True:
+            with _driver_frame(self.driver):
+                if (
+                    self.driver.has_marker("payment_page_markers")
+                    or self.driver.has_marker("slider_markers")
+                    or self.driver.marker_hit("risk_markers")
+                    or self.driver.has_marker("viewer_section_markers")
+                    or self.driver.selected_viewer_count() is not None
+                    or any(self.driver.exists_text(n) for n in self.cfg.viewers if n)
+                ):
+                    return
+            if self._now() >= deadline:
+                return
+            self._sleep(0.05)
+
     def _select_viewer(self) -> State:
         start = time.perf_counter()
         self._enter(State.SELECT_VIEWER)
-        interval = self._retry_interval_s()
         quantity = self.cfg.target.quantity
+        self._wait_viewer_page()
+
+        # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选
+        count = self.driver.selected_viewer_count()
+        if count == quantity:
+            self._record(State.SELECT_VIEWER, start, True, f"viewers={count} (preselected)")
+            return State.SUBMIT
+
         for name in self.cfg.viewers:
             if name and self.driver.exists_text(name):
                 result = self.driver.click_text(name, timeout_ms=500)

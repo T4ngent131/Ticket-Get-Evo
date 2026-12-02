@@ -18,7 +18,7 @@ confirm_button:        # 选票页「确定/提交」按钮
   resource_id: "cn.damai:id/btn_buy_view"
   texts: ["确定", "提交", "确认"]
 viewer_checkbox:       # 观演人勾选，走 click_text(姓名) 点其行/勾选框
-  resource_id: ""      # TODO: 待真机抓取 resourceId，当前用 text 匹配
+  resource_id: "cn.damai:id/checkbox"
 viewer_section_markers:  # 出现任一 = 当前页存在观演人选择区（simple 平台用来判断是否跳过观演人步骤）
   texts: ["选择观演人", "观演人", "实名观演人", "添加观演人"]
 submit_order_button:   # 订单页「提交订单/立即支付」上一步的提交按钮（不是付款按钮）

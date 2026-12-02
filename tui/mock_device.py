@@ -15,7 +15,7 @@ from xml.sax.saxutils import escape
 PACKAGE = "cn.damai"
 
 QUANTITY_ID = "cn.damai:id/quantity_plus"
-VIEWER_ID = "cn.damai:id/viewer_item"
+VIEWER_ID = "cn.damai:id/checkbox"
 
 DEFAULT_SESSIONS = ["2026-01-10 周六 19:30", "2026-01-11 周日 19:30"]
 DEFAULT_PRICES = ["680", "580"]
