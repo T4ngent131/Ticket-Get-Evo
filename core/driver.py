@@ -52,6 +52,7 @@ class PageSnapshot:
     enabled_texts: frozenset[str]
     resource_ids: frozenset[str]
     captured_at: float
+    packages: frozenset[str] = frozenset()
 
 
 def _parse_hierarchy(xml: str, captured_at: float) -> PageSnapshot | None:
@@ -66,10 +67,12 @@ def _parse_hierarchy(xml: str, captured_at: float) -> PageSnapshot | None:
     texts: set[str] = set()
     enabled_texts: set[str] = set()
     resource_ids: set[str] = set()
+    packages: set[str] = set()
     for elem in root.iter("node"):
         text = (elem.get("text") or "").strip()
         desc = (elem.get("content-desc") or "").strip()
         rid = (elem.get("resource-id") or "").strip()
+        pkg = (elem.get("package") or "").strip()
         enabled = (elem.get("enabled") or "").lower() != "false"
         clickable = (elem.get("clickable") or "").lower() == "true"
         checked = (elem.get("checked") or "").lower()
@@ -85,6 +88,8 @@ def _parse_hierarchy(xml: str, captured_at: float) -> PageSnapshot | None:
                 enabled_texts.add(desc)
         if rid:
             resource_ids.add(rid)
+        if pkg:
+            packages.add(pkg)
     if not nodes:
         return None
     return PageSnapshot(
@@ -93,6 +98,7 @@ def _parse_hierarchy(xml: str, captured_at: float) -> PageSnapshot | None:
         enabled_texts=frozenset(enabled_texts),
         resource_ids=frozenset(resource_ids),
         captured_at=captured_at,
+        packages=frozenset(packages),
     )
 
 
@@ -456,8 +462,14 @@ class Driver:
         return self.selectors.texts(name)
 
     def has_marker(self, name: str) -> bool:
-        """当前页是否出现某个标记集合里的任一文字。"""
-        return self.page_contains_any(self.marker_texts(name)) is not None
+        """当前页是否出现某个标记集合里的任一文字（付款页同步识别支付宝/微信包名）。"""
+        if self.page_contains_any(self.marker_texts(name)) is not None:
+            return True
+        if name == "payment_page_markers":
+            snap = self._get_frame_snapshot()
+            if snap is not None and (snap.packages & {"com.eg.android.AlipayGphone", "com.tencent.mm"}):
+                return True
+        return False
 
     def detect_markers(self, names: list[str]) -> str | None:
         """按给定顺序检测多个标记集合，返回第一个命中的集合名。"""

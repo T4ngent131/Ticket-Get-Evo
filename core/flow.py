@@ -459,6 +459,13 @@ class Flow:
                     if attempt > 0:
                         self._forget_point("price", price)
                     cached_pt = self._point_cache.get(self._point_cache_key("price", price)) if attempt == 0 else None
+                    if cached_pt is not None and callable(click_pt_fn):
+                        result = click_pt_fn(*cached_pt, label=f"cached_price:{price}")
+                        if result.ok:
+                            self.logger.info("已选票档：%s", price)
+                            self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                            return self._after_price_selected()
+                        self._forget_point("price", price)
                     with _driver_frame(self.driver):
                         selectable = _exists_selectable(self.driver, price)
                         in_sku_page = selectable or self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
@@ -608,21 +615,21 @@ class Flow:
         if early == "slider":
             self._takeover("slider", "确认后出现验证")
 
-        # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选
-        count = self.driver.selected_viewer_count()
-        if count == quantity:
-            self._record(State.SELECT_VIEWER, start, True, f"viewers={count} (preselected)")
-            return State.SUBMIT
+        # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选；合并单帧减少 RPC
+        with _driver_frame(self.driver):
+            count = self.driver.selected_viewer_count()
+            if count == quantity:
+                self._record(State.SELECT_VIEWER, start, True, f"viewers={count} (preselected)")
+                return State.SUBMIT
 
-        for name in self.cfg.viewers:
-            if name and self.driver.exists_text(name):
-                result = self.driver.click_text(name, timeout_ms=500)
-                if not result.ok:
-                    self.logger.warning("观演人「%s」点击失败（%s）", name, result.detail)
-            else:
-                self.logger.warning("观演人「%s」不在当前页面", name)
-            self._sleep(0.05)
-        self._sleep(0.05)
+            for name in self.cfg.viewers:
+                if name and self.driver.exists_text(name):
+                    result = self.driver.click_text(name, timeout_ms=500)
+                    if not result.ok:
+                        self.logger.warning("观演人「%s」点击失败（%s）", name, result.detail)
+                else:
+                    self.logger.warning("观演人「%s」不在当前页面", name)
+        self._sleep(0.02)
 
         count = self.driver.selected_viewer_count()
         if count is None:
@@ -659,7 +666,7 @@ class Flow:
         start = time.perf_counter()
         self._enter(State.SUBMIT)
 
-        # 提交前断言：观演人数、风控标记、提交按钮三件事都要过（§9.3，不可跳过）
+        # 提交前断言：观演人数、风控标记、提交按钮三件事都要过（§9.3，不可跳过）；同帧内直接点击提交按钮省掉一次 XML 抓取
         with _driver_frame(self.driver):
             required = self.hooks.viewer_required(self.driver)
             count = self.driver.selected_viewer_count()
@@ -671,6 +678,7 @@ class Flow:
                 self._takeover("viewer_confirm", f"提交前发现观演人 {count} 人，与购票数量不一致")
 
             risk_hit = self.driver.marker_hit("risk_markers")
+            result = None if risk_hit else self.driver.click_by_name("submit_order_button", timeout_ms=600)
         if risk_hit:
             count_risk = self.bump_risk(str(risk_hit))
             if count_risk >= self.risk_limit:
@@ -679,9 +687,8 @@ class Flow:
             self._record(State.SUBMIT, start, False, "risk_retry")
             return self._buying()
 
-        result = self.driver.click_by_name("submit_order_button", timeout_ms=600)
-        if not result.ok:
-            self._record(State.SUBMIT, start, False, result.detail or "submit_not_found")
+        if result is None or not result.ok:
+            self._record(State.SUBMIT, start, False, (result.detail if result else "") or "submit_not_found")
             self._takeover("viewer_confirm", "找不到提交订单按钮，请人工确认当前页面")
 
         deadline = self._now() + SUBMIT_SETTLE_S
