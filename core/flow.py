@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -225,6 +226,31 @@ class Flow:
         keyword = self.cfg.show.keyword
         return any(keyword in text for text in texts)
 
+    def _warmup_media_async(self) -> None:
+        """后台预热 scrcpy 实时帧流与 DirectML GPU OCR，不阻塞 READY 返回。"""
+        device = getattr(self.driver, "device", None)
+        start_stream = getattr(device, "start_screen_stream", None)
+        if not callable(start_stream):
+            return
+
+        def _worker() -> None:
+            if callable(start_stream):
+                try:
+                    ok = start_stream(self.logger)
+                    if ok:
+                        self.logger.info("scrcpy 实时帧流已就绪（<5ms 取图）")
+                except Exception:
+                    pass
+            try:
+                from core.ocr import warmup_ocr
+
+                provider = warmup_ocr()
+                self.logger.info("OCR 引擎预热完成（provider=%s）", provider)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="ticketbot-warmup", daemon=True).start()
+
     def ensure_ready(self) -> None:
         """确认停在目标演出详情页；不在则尝试兜底点进一次，仍失败抛 PrecheckError。"""
         start = time.perf_counter()
@@ -241,6 +267,7 @@ class Flow:
                 raise PrecheckError(
                     f"当前页面未找到关键字「{self.cfg.show.keyword}」，请先在手机上打开目标演出详情页再运行"
                 )
+        self._warmup_media_async()
         self._prefetch_buy_point()
         self._record(State.READY, start, True, "detail_page_ok")
 
@@ -264,22 +291,31 @@ class Flow:
 
     def run_from_buying(self) -> FlowResult:
         """从 BUYING 开始跑后续状态机（--leak-only 与捡漏切回也走这里）。"""
-        state = self._buying()
-        while True:
-            if state == State.SELECT_SESSION:
-                state = self._select_session()
-            elif state == State.SELECT_PRICE:
-                state = self._select_price()
-            elif state == State.CONFIRM:
-                state = self._confirm()
-            elif state == State.SELECT_VIEWER:
-                state = self._select_viewer()
-            elif state == State.SUBMIT:
-                state = self._submit()
-            elif state == State.SUCCESS:
-                return self._finish_success()
-            else:  # pragma: no cover - 防御
-                raise SoldOutError(f"状态机进入未知状态 {state}")
+        try:
+            state = self._buying()
+            while True:
+                if state == State.SELECT_SESSION:
+                    state = self._select_session()
+                elif state == State.SELECT_PRICE:
+                    state = self._select_price()
+                elif state == State.CONFIRM:
+                    state = self._confirm()
+                elif state == State.SELECT_VIEWER:
+                    state = self._select_viewer()
+                elif state == State.SUBMIT:
+                    state = self._submit()
+                elif state == State.SUCCESS:
+                    return self._finish_success()
+                else:  # pragma: no cover - 防御
+                    raise SoldOutError(f"状态机进入未知状态 {state}")
+        finally:
+            device = getattr(self.driver, "device", None)
+            stop_stream = getattr(device, "stop_screen_stream", None)
+            if callable(stop_stream):
+                try:
+                    stop_stream()
+                except Exception:
+                    pass
 
     def _finish_success(self) -> FlowResult:
         log_result(self.logger, "SUCCESS 已进入待付款页，脚本停止，请立即手动付款")
@@ -319,27 +355,51 @@ class Flow:
                         self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
                         last_detail = "clicked"
                 else:
-                    with _driver_frame(self.driver):
-                        self._check_risk()
-                        takeover = detect_takeover(self.driver)
-                        if takeover == "payment":
-                            self._record(State.BUYING, start, True, "payment_page")
-                            return State.SUCCESS
-                        if takeover in ("slider", "seat"):
-                            self._takeover(takeover, "BUYING 阶段检测到接管页面")
-                        not_started = self.driver.has_marker("not_started_markers")
+                    # 若 scrcpy 实时帧流活跃且有缓存坐标，1-2ms 像素探测按钮亮起后再抢点，避免无效 XML 轮询
+                    device = getattr(self.driver, "device", None)
+                    rgb_fn = getattr(device, "latest_rgb_frame", None)
+                    disp_fn = getattr(device, "display_size", None)
+                    probe_warm: bool | None = None
+                    if (
+                        self._cached_buy_point is not None
+                        and callable(rgb_fn)
+                        and callable(getattr(self.driver, "click_point", None))
+                    ):
+                        rgb = rgb_fn()
+                        if rgb is not None:
+                            from core.pixel_probe import is_warm_action_button
 
-                    if not_started:
-                        last_detail = "not_started"
-                    else:
-                        result = self.driver.click_by_name("buy_button", timeout_ms=500)
-                        if not result.ok:
-                            last_detail = result.detail or "buy_button_not_found"
-                        else:
-                            if "ocr" in (result.detail or ""):
-                                self._remember_ocr_point("buy", "buy_button")
-                            self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
+                            disp = disp_fn() if callable(disp_fn) else None
+                            probe_warm = is_warm_action_button(rgb, *self._cached_buy_point, screen_size=disp)
+                    if probe_warm is True:
+                        result = self.driver.click_point(*self._cached_buy_point, label="pixel_buy_point")
+                        if result.ok:
+                            self.logger.info("像素探测命中亮色按钮并点击 (+%dms, %s)", result.elapsed_ms, result.detail)
                             last_detail = "clicked"
+                        else:
+                            last_detail = result.detail or "buy_button_not_found"
+                    else:
+                        with _driver_frame(self.driver):
+                            self._check_risk()
+                            takeover = detect_takeover(self.driver)
+                            if takeover == "payment":
+                                self._record(State.BUYING, start, True, "payment_page")
+                                return State.SUCCESS
+                            if takeover in ("slider", "seat"):
+                                self._takeover(takeover, "BUYING 阶段检测到接管页面")
+                            not_started = self.driver.has_marker("not_started_markers")
+
+                        if not_started:
+                            last_detail = "not_started"
+                        else:
+                            result = self.driver.click_by_name("buy_button", timeout_ms=500)
+                            if not result.ok:
+                                last_detail = result.detail or "buy_button_not_found"
+                            else:
+                                if "ocr" in (result.detail or ""):
+                                    self._remember_ocr_point("buy", "buy_button")
+                                self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
+                                last_detail = "clicked"
             except TakeoverRequired:
                 raise
             except RiskControlError:

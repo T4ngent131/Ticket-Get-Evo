@@ -116,6 +116,55 @@ class Device:
     def __init__(self, serial: str = "") -> None:
         self.serial = (serial or "").strip()
         self._d = None
+        self._screen_stream = None
+        self._display_size: tuple[int, int] | None = None
+
+    def display_size(self) -> tuple[int, int] | None:
+        """返回设备屏幕物理宽高 `(width, height)`（缓存结果，失败返回 None）。"""
+        if self._display_size is not None:
+            return self._display_size
+        if self._d is None:
+            return None
+        try:
+            info = self._d.info or {}
+            w = int(info.get("displayWidth") or 0)
+            h = int(info.get("displayHeight") or 0)
+            if w > 0 and h > 0:
+                self._display_size = (w, h)
+                return self._display_size
+        except Exception:
+            pass
+        return None
+
+    def start_screen_stream(self, logger=None) -> bool:
+        """尝试启动 scrcpy 实时帧流（失败静默返回 False，不影响回退截图）。"""
+        if self._screen_stream is not None and self._screen_stream.is_alive():
+            return True
+        try:
+            from core.screen_stream import ScrcpyScreenStream
+
+            stream = ScrcpyScreenStream(self.serial, logger=logger)
+            if stream.start(wait_first_frame_s=1.8):
+                self._screen_stream = stream
+                return True
+            stream.stop()
+        except Exception:
+            pass
+        return False
+
+    def stop_screen_stream(self) -> None:
+        if self._screen_stream is not None:
+            try:
+                self._screen_stream.stop()
+            except Exception:
+                pass
+            self._screen_stream = None
+
+    def latest_rgb_frame(self, max_age_s: float = 0.6):
+        """若 scrcpy 实时帧流活跃，直接返回最新 RGB numpy 数组（< 2ms），否则 None。"""
+        if self._screen_stream is None:
+            return None
+        return self._screen_stream.latest_rgb(max_age_s=max_age_s)
 
     # ------------------------------------------------------------------ 连接
     def connect(self) -> None:
@@ -270,9 +319,19 @@ class Device:
 
     # ------------------------------------------------------------------ OCR 辅助
     def screenshot_image(self):
-        """截取当前屏幕并返回 PIL.Image 对象。"""
+        """截取当前屏幕并返回 PIL.Image 对象（优先从 scrcpy 内存帧流秒取）。"""
         from PIL import Image
 
+        if self._screen_stream is not None:
+            try:
+                stream_img = self._screen_stream.latest_image(max_age_s=0.6)
+                if isinstance(stream_img, Image.Image):
+                    disp = self.display_size()
+                    if disp is not None and stream_img.size != disp:
+                        stream_img = stream_img.resize(disp, Image.Resampling.BILINEAR)
+                    return stream_img
+            except Exception:
+                pass
         try:
             img = self.raw.screenshot()
             if isinstance(img, Image.Image):

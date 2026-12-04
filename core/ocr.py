@@ -23,6 +23,8 @@ from typing import Any
 _RAPID_LOCK = threading.Lock()
 _RAPID_ENGINE: Any = None
 _RAPID_INIT_FAILED = False
+_RAPID_WARMED = False
+_RAPID_PROVIDER = "cpu"
 
 
 @dataclass(frozen=True)
@@ -126,8 +128,17 @@ def merge_same_line_boxes(boxes: list[OcrBox], *, max_gap_ratio: float = 1.8) ->
     return merged_out
 
 
+def _has_dml_provider() -> bool:
+    try:
+        import onnxruntime as ort
+
+        return "DmlExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        return False
+
+
 def _get_rapidocr():
-    global _RAPID_ENGINE, _RAPID_INIT_FAILED
+    global _RAPID_ENGINE, _RAPID_INIT_FAILED, _RAPID_PROVIDER
     if _RAPID_ENGINE is not None:
         return _RAPID_ENGINE
     if _RAPID_INIT_FAILED:
@@ -140,11 +151,37 @@ def _get_rapidocr():
         try:
             from rapidocr_onnxruntime import RapidOCR
 
+            if _has_dml_provider():
+                try:
+                    _RAPID_ENGINE = RapidOCR(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
+                    _RAPID_PROVIDER = "dml"
+                    return _RAPID_ENGINE
+                except Exception:
+                    pass
             _RAPID_ENGINE = RapidOCR()
+            _RAPID_PROVIDER = "cpu"
             return _RAPID_ENGINE
         except Exception:
             _RAPID_INIT_FAILED = True
             return None
+
+
+def warmup_ocr() -> str:
+    """在 READY 阶段预热 RapidOCR（尤其是 DirectML 首次 shader 编译），返回所用引擎标识。"""
+    global _RAPID_WARMED
+    engine = _get_rapidocr()
+    if engine is None:
+        return "none"
+    if not _RAPID_WARMED:
+        try:
+            import numpy as np
+
+            dummy = np.zeros((160, 320, 3), dtype=np.uint8)
+            engine(dummy)
+            _RAPID_WARMED = True
+        except Exception:
+            pass
+    return _RAPID_PROVIDER
 
 
 def _run_rapidocr(
@@ -321,21 +358,6 @@ def recognize_image(
         elapsed_ms=int((time.perf_counter() - t0) * 1000),
         image_size=size,
     )
-
-
-def warmup_ocr() -> bool:
-    """在预热阶段提前加载 RapidOCR 模型，避免开票瞬间冷启动耗时。"""
-    engine = _get_rapidocr()
-    if engine is None:
-        return False
-    try:
-        import numpy as np
-
-        dummy = np.zeros((32, 96, 3), dtype=np.uint8)
-        engine(dummy)
-        return True
-    except Exception:
-        return True
 
 
 def _norm_text(text: str) -> str:

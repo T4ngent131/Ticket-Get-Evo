@@ -60,6 +60,7 @@ HIDDEN_IMPORTS = [
     "numpy",
     "pyclipper",
     "shapely",
+    "av",
 ]
 
 COLLECT_DATA = [
@@ -71,6 +72,7 @@ COLLECT_DATA = [
 
 COLLECT_BINARIES = [
     "onnxruntime",
+    "av",
 ]
 
 # 明确排除的重型/无关模块，减小体积。
