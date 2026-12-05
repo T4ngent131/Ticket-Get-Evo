@@ -1,0 +1,210 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#F5F5F7">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="TicketBot 手机端（零 OCR 无障碍）"
+            android:textColor="#111827"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="#FFFFFF"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tv_acc_status"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="无障碍服务：未开启"
+                    android:textColor="#111827"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btn_grant_acc"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="去开启"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tv_overlay_status"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="悬浮窗权限：未开启"
+                    android:textColor="#111827"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btn_grant_overlay"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="去授权"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="#FFFFFF"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_time_now"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:text="立即补跑"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btn_time_1min"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:text="+1分钟演练"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <EditText
+                android:id="@+id/et_sale_time"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:hint="开票时间（留空=立即，格式 2026-12-06 12:00:00）"
+                android:inputType="text"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/et_early_ms"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="提前触发毫秒（0-500，默认 200）"
+                android:inputType="number"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/et_session_idx"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="场次序号（从 1 开始，如 1）"
+                android:inputType="text"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/et_price_idx"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="票档序号（多个按优先级逗号隔开，如 1, 2）"
+                android:inputType="text"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/et_viewers"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="观演人姓名（多个逗号隔开，如 谭聪宜）"
+                android:inputType="text"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/et_quantity"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="购票张数（1-4）"
+                android:inputType="number"
+                android:textSize="13sp" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/sw_fallback"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="售罄时顺延尝试下一序号" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btn_ntp"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:text="NTP 校时"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btn_save_overlay"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1.3"
+                android:text="保存并开悬浮窗"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/btn_open_damai"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:text="打开大麦"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tv_logs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="#111827"
+            android:fontFamily="monospace"
+            android:minHeight="120dp"
+            android:padding="10dp"
+            android:text="等待操作…"
+            android:textColor="#E5E7EB"
+            android:textSize="11sp" />
+    </LinearLayout>
+</ScrollView>

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">TicketBot 助手</string>
+    <string name="accessibility_service_label">TicketBot 无障碍抢票助手</string>
+    <string name="accessibility_service_desc">在大麦 App 内按预设序号自动选场次、票档、观演人并点击提交，到达付款页立即停止交由人工付款。</string>
+</resources>
