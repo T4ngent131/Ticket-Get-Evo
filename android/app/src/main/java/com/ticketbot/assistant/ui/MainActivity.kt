@@ -126,9 +126,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPermissions() {
         val accOn = TicketAccessibilityService.instance != null
-        tvAccStatus.text = if (accOn) "无障碍服务：已开启" else "无障碍服务：未开启"
+        tvAccStatus.text = when {
+            accOn -> "无障碍服务：已开启"
+            isAccessibilityEnabledInSettings() -> "无障碍服务：已被占用（请关闭 PC 版 uiautomator2 或重开开关）"
+            else -> "无障碍服务：未开启"
+        }
         val ovOn = Settings.canDrawOverlays(this)
         tvOverlayStatus.text = if (ovOn) "悬浮窗权限：已开启" else "悬浮窗权限：未开启"
+    }
+
+    private fun isAccessibilityEnabledInSettings(): Boolean {
+        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: ""
+        return enabled.contains(TicketAccessibilityService::class.java.name)
     }
 
     private fun loadToForm() {
