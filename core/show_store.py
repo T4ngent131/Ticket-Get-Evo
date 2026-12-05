@@ -81,6 +81,29 @@ def split_items(text: str) -> list[str]:
     return [item.strip() for item in parts if item.strip()]
 
 
+def parse_index_items(text: str, label: str = "序号") -> list[int]:
+    """把逗号/顿号/空格分隔的 1-based 序号拆成去重正整数列表。"""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    parts = re.split(r"[,，、\s\r\n]+", raw)
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in parts:
+        if not part:
+            continue
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise ConfigError(f"{label}必须是正整数（如 1, 2），当前包含 {part!r}") from exc
+        if val < 1:
+            raise ConfigError(f"{label}必须 >= 1，当前包含 {val}")
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 def _as_int_field(value: Any, label: str) -> int:
     try:
         return int(str(value).strip())
@@ -97,10 +120,27 @@ def _as_float_field(value: Any, label: str) -> float:
 
 def form_to_config_dict(form: dict[str, Any]) -> dict[str, Any]:
     """把表单输入字典转换为标准场次配置 dict。"""
+    session_indices = parse_index_items(str(form.get("session_indices", "")), "场次序号")
+    price_indices = parse_index_items(str(form.get("price_indices", "")), "票档序号")
     sessions = split_items(str(form.get("sessions", "")))
+    if not sessions and session_indices:
+        sessions = [f"第{i}场" for i in session_indices]
     prices = split_items(str(form.get("prices", "")))
+    if not prices and price_indices:
+        prices = [f"第{i}档" for i in price_indices]
     viewers = split_items(str(form.get("viewers", "")))
     quantity = _as_int_field(form.get("quantity", 1), "购票张数")
+
+    target_dict: dict[str, Any] = {
+        "sessions": sessions,
+        "prices": prices,
+        "quantity": quantity,
+        "fallback": bool(form.get("fallback", False)),
+    }
+    if session_indices:
+        target_dict["session_indices"] = session_indices
+    if price_indices:
+        target_dict["price_indices"] = price_indices
 
     return {
         "platform": str(form.get("platform", "damai")).strip(),
@@ -109,12 +149,7 @@ def form_to_config_dict(form: dict[str, Any]) -> dict[str, Any]:
             "keyword": str(form.get("keyword", "")).strip(),
             "sale_time": str(form.get("sale_time", "")).strip(),
         },
-        "target": {
-            "sessions": sessions,
-            "prices": prices,
-            "quantity": quantity,
-            "fallback": bool(form.get("fallback", False)),
-        },
+        "target": target_dict,
         "viewers": viewers,
         "seat": {
             "mode": str(form.get("seat_mode", "no_seat")).strip() or "no_seat",
@@ -151,6 +186,8 @@ def config_to_form_dict(cfg: ShowConfig | None = None) -> dict[str, Any]:
             "sale_time": tomorrow.strftime("%Y-%m-%d %H:%M:%S"),
             "sessions": "",
             "prices": "",
+            "session_indices": "",
+            "price_indices": "",
             "quantity": 1,
             "viewers": "",
             "fallback": False,
@@ -173,6 +210,8 @@ def config_to_form_dict(cfg: ShowConfig | None = None) -> dict[str, Any]:
         "sale_time": cfg.show.sale_time.strftime("%Y-%m-%d %H:%M:%S"),
         "sessions": ", ".join(cfg.target.sessions),
         "prices": ", ".join(cfg.target.prices),
+        "session_indices": ", ".join(str(i) for i in getattr(cfg.target, "session_indices", [])),
+        "price_indices": ", ".join(str(i) for i in getattr(cfg.target, "price_indices", [])),
         "quantity": cfg.target.quantity,
         "viewers": ", ".join(cfg.viewers),
         "fallback": cfg.target.fallback,

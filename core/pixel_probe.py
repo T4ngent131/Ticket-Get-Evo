@@ -2,7 +2,21 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+
+def parse_bounds_tuple(bounds: str) -> tuple[int, int, int, int] | None:
+    """解析 Android XML bounds 字符串 `[x1,y1][x2,y2]` 为四元组。"""
+    m = _BOUNDS_RE.search(bounds or "")
+    if not m:
+        return None
+    x1, y1, x2, y2 = (int(g) for g in m.groups())
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
 
 
 def _as_rgb_array(frame: Any):
@@ -92,4 +106,43 @@ def frame_diff_ratio(frame_a: Any, frame_b: Any, *, band: tuple[float, float] = 
     return float((diff > 24).mean())
 
 
-__all__ = ["frame_diff_ratio", "is_warm_action_button"]
+def is_sku_card_available(
+    frame: Any,
+    bounds: tuple[int, int, int, int] | None,
+    *,
+    screen_size: tuple[int, int] | None = None,
+    inset: int = 4,
+) -> bool | None:
+    """基于像素特征判断场次/票档卡片是否可选（亮橙选中或黑字可选 -> True；通体浅灰置灰 -> False）。"""
+    if bounds is None:
+        return None
+    arr = _as_rgb_array(frame)
+    if arr is None or arr.ndim != 3 or arr.shape[2] < 3:
+        return None
+    h, w = arr.shape[:2]
+    bx1, by1, bx2, by2 = bounds
+    x1, y1 = _scale_point(bx1, by1, w, h, screen_size)
+    x2, y2 = _scale_point(bx2, by2, w, h, screen_size)
+    x1 = max(0, x1 + inset)
+    y1 = max(0, y1 + inset)
+    x2 = min(w, x2 - inset)
+    y2 = min(h, y2 - inset)
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    patch = arr[y1:y2, x1:x2, :3].astype("int16")
+    if patch.size == 0:
+        return None
+    r = patch[:, :, 0]
+    g = patch[:, :, 1]
+    b = patch[:, :, 2]
+    warm_ratio = float(((r >= 175) & ((r - b) >= 55) & (r > g)).mean())
+    if warm_ratio >= 0.012:
+        return True
+    dark_ratio = float(((r < 110) & (g < 110) & (b < 110)).mean())
+    if dark_ratio >= 0.005:
+        return True
+    return False
+
+
+__all__ = ["frame_diff_ratio", "is_sku_card_available", "is_warm_action_button", "parse_bounds_tuple"]

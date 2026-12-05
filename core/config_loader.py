@@ -54,6 +54,8 @@ class TargetSection:
     prices: list[str]
     quantity: int
     fallback: bool = False
+    session_indices: list[int] = field(default_factory=list)
+    price_indices: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,22 @@ def _as_str_list(value: Any, path: str) -> list[str]:
     return result
 
 
+def _as_index_list(value: Any, path: str) -> list[int]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError(f"字段 {path} 必须是整数列表，当前为 {value!r}")
+    out: list[int] = []
+    seen: set[int] = set()
+    for index, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, int) or item < 1:
+            raise ConfigError(f"字段 {path}[{index}] 必须是 >= 1 的正整数，当前为 {item!r}")
+        if item not in seen:
+            seen.add(item)
+            out.append(int(item))
+    return out
+
+
 def _check_range(value: int, low: int, high: int, path: str) -> int:
     if value < low or value > high:
         raise ConfigError(f"字段 {path} 必须在 {low}-{high} 之间，当前为 {value}")
@@ -246,6 +264,8 @@ def load_config(path: str | Path, logger: logging.Logger | None = None) -> ShowC
     if quantity < low or quantity > high:
         raise ConfigError(f"字段 target.quantity 必须在 {low}-{high} 之间，当前为 {quantity}")
     fallback = _as_bool(target_raw.get("fallback"), "target.fallback", False)
+    session_indices = _as_index_list(target_raw.get("session_indices"), "target.session_indices")
+    price_indices = _as_index_list(target_raw.get("price_indices"), "target.price_indices")
 
     viewers = _as_str_list(raw.get("viewers"), "viewers")
     if quantity != len(viewers):
@@ -294,7 +314,14 @@ def load_config(path: str | Path, logger: logging.Logger | None = None) -> ShowC
         platform=platform_id,
         platform_info=platform_info,
         show=ShowSection(name=name, keyword=keyword, sale_time=sale_time),
-        target=TargetSection(sessions=sessions, prices=prices, quantity=quantity, fallback=fallback),
+        target=TargetSection(
+            sessions=sessions,
+            prices=prices,
+            quantity=quantity,
+            fallback=fallback,
+            session_indices=session_indices,
+            price_indices=price_indices,
+        ),
         viewers=viewers,
         seat=SeatSection(mode=seat_mode),
         strategy=StrategySection(

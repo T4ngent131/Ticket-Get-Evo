@@ -366,6 +366,24 @@ def _norm_text(text: str) -> str:
     return re.sub(r"(\d)[./](\d)", r"\1-\2", s)
 
 
+_DT_FULL_SIG_RE = re.compile(r"(20\d{2})[-./](\d{1,2})[-./](\d{1,2}).*?(\d{1,2}:\d{2})")
+_DT_MD_SIG_RE = re.compile(r"(\d{1,2})[-./月](\d{1,2})日?.*?(\d{1,2}:\d{2})")
+
+
+def _extract_datetime_sig(text: str) -> tuple[str, str] | None:
+    """提取规范日期时间签名 `(YYYY-MM-DD, HH:MM)` 或 `(MM-DD, HH:MM)`，屏蔽脏前缀与格式差异。"""
+    s = _norm_text(text)
+    m = _DT_FULL_SIG_RE.search(s)
+    if m:
+        y, mo, d, hm = m.groups()
+        return f"{y}-{int(mo):02d}-{int(d):02d}", hm
+    m2 = _DT_MD_SIG_RE.search(s)
+    if m2:
+        mo, d, hm = m2.groups()
+        return f"{int(mo):02d}-{int(d):02d}", hm
+    return None
+
+
 def match_boxes_center(boxes: list[OcrBox], targets: list[str], *, exact: bool = False) -> tuple[int, int, str] | None:
     """从已有 OcrBox 列表中匹配目标文案中心坐标（零 OCR 开销，供同页缓存复用）。"""
     cleaned = [t.strip() for t in targets if t and t.strip()]
@@ -381,6 +399,17 @@ def match_boxes_center(boxes: list[OcrBox], targets: list[str], *, exact: bool =
             bn_no_yuan = bn_clean[:-1] if bn_clean.endswith("元") and bn_clean[:-1].isdigit() else bn_clean
             if bn == tn or bn_clean == tn or (tn_no_yuan.isdigit() and bn_no_yuan == tn_no_yuan):
                 return box.cx, box.cy, box.text
+    for target in cleaned:
+        t_sig = _extract_datetime_sig(target)
+        if t_sig is None:
+            continue
+        for box in candidates:
+            b_sig = _extract_datetime_sig(box.text)
+            if b_sig is not None and (
+                b_sig == t_sig
+                or (b_sig[1] == t_sig[1] and (b_sig[0].endswith(t_sig[0]) or t_sig[0].endswith(b_sig[0])))
+            ):
+                return box.cx, box.cy, box.text
     if exact:
         return None
     for target in cleaned:
@@ -388,7 +417,9 @@ def match_boxes_center(boxes: list[OcrBox], targets: list[str], *, exact: bool =
         if len(tn) < 2:
             continue
         for box in candidates:
-            if tn in _norm_text(box.text):
+            bn = _norm_text(box.text)
+            bn_clean = re.sub(r"(?:预售|热卖)$", "", bn)
+            if tn in bn or (len(bn_clean) >= 6 and bn_clean in tn):
                 return box.cx, box.cy, box.text
     return None
 

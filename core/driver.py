@@ -44,6 +44,32 @@ class UiNode:
 
 
 @dataclass(frozen=True)
+class OptionBox:
+    """选票页场次/票档容器的结构化框（1-based 序号）。"""
+
+    index: int
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    enabled: bool = True
+    clickable: bool = True
+    text: str = ""
+
+    @property
+    def cx(self) -> int:
+        return (self.x1 + self.x2) // 2
+
+    @property
+    def cy(self) -> int:
+        return (self.y1 + self.y2) // 2
+
+    @property
+    def bounds_tuple(self) -> tuple[int, int, int, int]:
+        return self.x1, self.y1, self.x2, self.y2
+
+
+@dataclass(frozen=True)
 class PageSnapshot:
     """单帧控件树快照，用于在同一轮检测中避免重复 RPC。"""
 
@@ -331,7 +357,7 @@ class Driver:
                         from core.ocr import find_text_center
 
                         finder = find_text_center
-                    bottom_ratio = 0.78 if name == "buy_button" else None
+                    bottom_ratio = 0.22 if name == "buy_button" else None
                     try:
                         hit = finder(img, list(selector.texts), exact=True, region_bottom_ratio=bottom_ratio)
                     except TypeError:
@@ -531,6 +557,101 @@ class Driver:
         if not checked_any:
             return None
         return checked
+
+    # ------------------------------------------------------------ 容器序号定位
+    def _ensure_snapshot(self) -> PageSnapshot | None:
+        snap = self._get_frame_snapshot()
+        if snap is not None:
+            return snap
+        try:
+            xml = self.d.dump_hierarchy()
+        except Exception:
+            return None
+        return _parse_hierarchy(xml, self._monotonic())
+
+    def list_option_boxes(self, kind: str) -> list[OptionBox]:
+        """按容器 resource_id 列出选票页场次/票档卡片（按阅读顺序赋 1-based 序号）。"""
+        if kind not in ("session", "price"):
+            raise ValueError(f"未知选项类型: {kind!r}")
+        sel_name = "session_option" if kind == "session" else "price_option"
+        if sel_name not in self.selectors:
+            return []
+        rid = (self.selectors.get(sel_name).resource_id or "").strip()
+        if not rid:
+            return []
+
+        snap = self._ensure_snapshot()
+        if snap is None:
+            return []
+
+        from core.pixel_probe import parse_bounds_tuple
+
+        raw_items: list[tuple[tuple[int, int, int, int], UiNode]] = []
+        for node in snap.nodes:
+            if node.resource_id != rid:
+                continue
+            bt = parse_bounds_tuple(node.bounds)
+            if bt is not None:
+                raw_items.append((bt, node))
+        if not raw_items:
+            return []
+
+        # 大麦等平台 session_option 与 price_option 共用同一 resource_id，需按「票档」标题或最大纵向间距拆分
+        other_name = "price_option" if kind == "session" else "session_option"
+        other_rid = (self.selectors.get(other_name).resource_id or "").strip() if other_name in self.selectors else ""
+        if other_rid == rid:
+            split_y: int | None = None
+            for node in snap.nodes:
+                txt = (node.text or "").strip()
+                if txt == "票档" or (txt.startswith("票档") and "说明" not in txt):
+                    bt = parse_bounds_tuple(node.bounds)
+                    if bt is not None:
+                        split_y = bt[1]
+                        break
+            if split_y is None and len(raw_items) >= 2:
+                by_y = sorted(raw_items, key=lambda it: (it[0][1], it[0][0]))
+                heights = [bt[3] - bt[1] for bt, _ in by_y]
+                median_h = sorted(heights)[len(heights) // 2]
+                min_gap = max(40, int(median_h * 0.9))
+                best_gap = 0
+                for idx in range(len(by_y) - 1):
+                    gap = by_y[idx + 1][0][1] - by_y[idx][0][3]
+                    if gap > best_gap and gap > min_gap:
+                        best_gap = gap
+                        split_y = (by_y[idx][0][3] + by_y[idx + 1][0][1]) // 2
+
+            if split_y is not None:
+                if kind == "session":
+                    raw_items = [it for it in raw_items if ((it[0][1] + it[0][3]) // 2) < split_y]
+                else:
+                    raw_items = [it for it in raw_items if ((it[0][1] + it[0][3]) // 2) > split_y]
+            elif kind == "price":
+                return []
+
+        if not raw_items:
+            return []
+
+        heights = [bt[3] - bt[1] for bt, _ in raw_items]
+        median_h = sorted(heights)[len(heights) // 2]
+        row_unit = max(24, int(median_h * 0.6))
+        ordered = sorted(raw_items, key=lambda it: (round(((it[0][1] + it[0][3]) // 2) / row_unit), it[0][0]))
+        return [
+            OptionBox(
+                index=idx,
+                x1=bt[0],
+                y1=bt[1],
+                x2=bt[2],
+                y2=bt[3],
+                enabled=node.enabled,
+                clickable=node.clickable,
+                text=(node.text or node.content_desc or "").strip(),
+            )
+            for idx, (bt, node) in enumerate(ordered, start=1)
+        ]
+
+    def click_option_box(self, box: OptionBox, *, label: str = "") -> StepResult:
+        """按结构化容器框中心坐标点击（零 OCR）。"""
+        return self.click_point(box.cx, box.cy, label=label or f"option_{box.index}")
 
     # ------------------------------------------------------------ 其它
     def screenshot(self, tag: str = "shot") -> Path | None:

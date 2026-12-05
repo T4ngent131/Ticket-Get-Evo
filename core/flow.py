@@ -227,20 +227,21 @@ class Flow:
         return any(keyword in text for text in texts)
 
     def _warmup_media_async(self) -> None:
-        """后台预热 scrcpy 实时帧流与 DirectML GPU OCR，不阻塞 READY 返回。"""
+        """后台并行预热 scrcpy 实时帧流与 DirectML GPU OCR，互不阻塞且不阻塞 READY。"""
         device = getattr(self.driver, "device", None)
         start_stream = getattr(device, "start_screen_stream", None)
         if not callable(start_stream):
             return
 
-        def _worker() -> None:
-            if callable(start_stream):
-                try:
-                    ok = start_stream(self.logger)
-                    if ok:
-                        self.logger.info("scrcpy 实时帧流已就绪（<5ms 取图）")
-                except Exception:
-                    pass
+        def _stream_worker() -> None:
+            try:
+                ok = start_stream(self.logger)
+                if ok:
+                    self.logger.info("scrcpy 实时帧流已就绪（<5ms 取图）")
+            except Exception as exc:
+                self.logger.warning("scrcpy 帧流预热异常：%s", exc)
+
+        def _ocr_worker() -> None:
             try:
                 from core.ocr import warmup_ocr
 
@@ -249,7 +250,8 @@ class Flow:
             except Exception:
                 pass
 
-        threading.Thread(target=_worker, name="ticketbot-warmup", daemon=True).start()
+        threading.Thread(target=_stream_worker, name="ticketbot-stream-warmup", daemon=True).start()
+        threading.Thread(target=_ocr_worker, name="ticketbot-ocr-warmup", daemon=True).start()
 
     def ensure_ready(self) -> None:
         """确认停在目标演出详情页；不在则尝试兜底点进一次，仍失败抛 PrecheckError。"""
@@ -463,11 +465,55 @@ class Flow:
         sessions = list(self.cfg.target.sessions)
         return sessions if self.cfg.target.fallback else sessions[:1]
 
+    def _try_select_by_index(self, kind: str, indices: list[int]) -> tuple[bool, str]:
+        """按 1-based 容器序号直击（0 OCR），配合像素探测跳过置灰项。"""
+        list_fn = getattr(self.driver, "list_option_boxes", None)
+        click_box_fn = getattr(self.driver, "click_option_box", None)
+        if not indices or not callable(list_fn) or not callable(click_box_fn):
+            return False, ""
+        boxes = list_fn(kind)
+        if not boxes:
+            return False, ""
+
+        by_idx = {b.index: b for b in boxes}
+        device = getattr(self.driver, "device", None)
+        rgb_fn = getattr(device, "latest_rgb_frame", None)
+        disp_fn = getattr(device, "display_size", None)
+        rgb = rgb_fn() if callable(rgb_fn) else None
+        disp = disp_fn() if (rgb is not None and callable(disp_fn)) else None
+
+        candidates = indices if (self.cfg.target.fallback or kind == "price") else indices[:1]
+        for idx in candidates:
+            box = by_idx.get(idx)
+            if box is None or not box.enabled:
+                continue
+            if rgb is not None:
+                from core.pixel_probe import is_sku_card_available
+
+                if is_sku_card_available(rgb, box.bounds_tuple, screen_size=disp) is False:
+                    self.logger.warning("%s #%d 像素检测置灰/缺货，跳过", "场次" if kind == "session" else "票档", idx)
+                    continue
+            res = click_box_fn(box, label=f"{kind}_index:{idx}")
+            if res.ok:
+                return True, f"#{idx}"
+        return False, "index_unavailable"
+
     def _select_session(self) -> State:
         start = time.perf_counter()
         self._enter(State.SELECT_SESSION)
         interval = self._retry_interval_s()
         click_pt_fn = getattr(self.driver, "click_point", None)
+        session_indices = list(getattr(self.cfg.target, "session_indices", []) or [])
+        if session_indices:
+            for _ in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
+                with _driver_frame(self.driver):
+                    ok, tag = self._try_select_by_index("session", session_indices)
+                    if ok:
+                        self.logger.info("已按序号选场次：%s（零OCR）", tag)
+                        self._record(State.SELECT_SESSION, start, True, f"session={tag}")
+                        return State.SELECT_PRICE
+                self._sleep(interval)
+
         for session in self._session_candidates():
             for try_index in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
                 cached_pt = self._point_cache.get(self._point_cache_key("session", session)) if try_index == 0 else None
@@ -493,6 +539,16 @@ class Flow:
                             self._record(State.SELECT_SESSION, start, True, f"session={session}")
                             return State.SELECT_PRICE
                         self._forget_point("session", session)
+                        # 单场次兜底：选票页内只有一个场次框时直接点它，避免文字格式差异导致误报售罄
+                        list_fn = getattr(self.driver, "list_option_boxes", None)
+                        click_box_fn = getattr(self.driver, "click_option_box", None)
+                        if callable(list_fn) and callable(click_box_fn):
+                            only_boxes = list_fn("session")
+                            if len(only_boxes) == 1 and only_boxes[0].enabled:
+                                if click_box_fn(only_boxes[0], label="single_session_fallback").ok:
+                                    self.logger.info("单场次兜底命中唯一场次卡片，直接进入选票档")
+                                    self._record(State.SELECT_SESSION, start, True, f"session=single:{session}")
+                                    return State.SELECT_PRICE
                         self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
                     else:
                         self.logger.warning("场次「%s」不存在或已置灰", session)
@@ -510,6 +566,18 @@ class Flow:
         tried = 0
         rounds = 1 if self.cfg.target.fallback else MAX_SESSION_RETRY
         click_pt_fn = getattr(self.driver, "click_point", None)
+        price_indices = list(getattr(self.cfg.target, "price_indices", []) or [])
+        if price_indices:
+            for attempt in range(rounds):
+                with _driver_frame(self.driver):
+                    ok, tag = self._try_select_by_index("price", price_indices)
+                    if ok:
+                        self.logger.info("已按序号选票档：%s（零OCR）", tag)
+                        self._record(State.SELECT_PRICE, start, True, f"price={tag}")
+                        return self._after_price_selected()
+                self._sleep(interval)
+            self._record(State.SELECT_PRICE, start, False, f"price_indices={price_indices}")
+            raise SoldOutError("所有候选票档序号均不可用（售罄/置灰）")
         for attempt in range(rounds):
             if attempt > 0:
                 self.logger.warning("票档全部不可用，第 %d 次重试选票档", attempt + 1)
@@ -646,7 +714,8 @@ class Flow:
     # ------------------------------------------------------------ 观演人
     def _wait_viewer_page(self, timeout_s: float = 2.5) -> str | None:
         """等待确认订单页渲染出观演人区或提交按钮（避免刚点确定就误判找不到观演人）。"""
-        deadline = self._now() + timeout_s
+        started = self._now()
+        deadline = started + timeout_s
         while True:
             with _driver_frame(self.driver):
                 if self.driver.has_marker("payment_page_markers"):
@@ -660,6 +729,13 @@ class Flow:
                     or any(self.driver.exists_text(n) for n in self.cfg.viewers if n)
                 ):
                     return None
+                # 若超过 0.6s 仍停在选票页（confirm_button 还在），说明点确定未跳转，清缓存并快速退出避免白等 2.5s
+                if (self._now() - started) >= 0.6 and self.driver.exists_by_name("confirm_button"):
+                    for s in self.cfg.target.sessions:
+                        self._forget_point("session", s)
+                    for p in self.cfg.target.prices:
+                        self._forget_point("price", p)
+                    return "stuck_sku"
             if self._now() >= deadline:
                 return None
             self._sleep(0.04)
@@ -674,6 +750,9 @@ class Flow:
             return State.SUCCESS
         if early == "slider":
             self._takeover("slider", "确认后出现验证")
+        if early == "stuck_sku":
+            self._record(State.SELECT_VIEWER, start, False, "stuck_sku")
+            self._takeover("viewer_confirm", "点击确定后仍停留在选票页（可能该票档已售罄/缺货），请人工确认")
 
         # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选；合并单帧减少 RPC
         with _driver_frame(self.driver):

@@ -277,8 +277,9 @@ def parse_page_boxes(
         if any(noise in text for noise in _NOISE_SUBSTRINGS):
             continue
 
-        if _SESSION_RE.search(text) and not any(k in text for k in _SALE_KEYWORDS) and len(text) <= 45:
-            clean_sess = re.sub(r"[\s|丨｜,，]+约\s*\d+\s*分钟.*$", "", text).strip()
+        m_sess = _SESSION_RE.search(text)
+        if m_sess and not any(k in text for k in _SALE_KEYWORDS) and len(text) <= 45:
+            clean_sess = re.sub(r"[\s|丨｜,，]+约\s*\d+\s*分钟.*$", "", text[m_sess.start():]).strip()
             if clean_sess:
                 sessions.append(clean_sess)
             continue

@@ -118,18 +118,19 @@ class ScrcpyScreenStream:
             server_cmd = (
                 f"CLASSPATH={REMOTE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server "
                 f"{SCRCPY_SERVER_VERSION} "
-                f"tunnel_forward=true audio=false control=false "
-                f"send_device_meta=false send_frame_meta=false send_codec_meta=false "
-                f"send_dummy_byte=false raw_stream=true "
-                f"max_size={self.max_size} max_fps={self.max_fps} video_bit_rate={self.bit_rate}"
+                f"tunnel_forward=true audio=false control=false raw_stream=true "
+                f"video_codec=h264 max_size={self.max_size} max_fps={self.max_fps} "
+                f"video_bit_rate={self.bit_rate} cleanup=false log_level=warn"
             )
             self._proc = subprocess.Popen(
                 [*prefix, "shell", server_cmd],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 creationflags=flags,
             )
-        except Exception:
+        except Exception as exc:
+            if self.logger is not None:
+                self.logger.warning("scrcpy 帧流启动异常：%s", exc)
             self.stop()
             return False
 
@@ -144,6 +145,14 @@ class ScrcpyScreenStream:
         self._thread.start()
         got_first = self._ready_event.wait(timeout=max(0.2, wait_first_frame_s))
         if not got_first and not self._alive:
+            detail = ""
+            if self._proc is not None and self._proc.poll() is not None and self._proc.stdout is not None:
+                try:
+                    detail = self._proc.stdout.read().decode("utf-8", "ignore").strip()[:240]
+                except Exception:
+                    detail = ""
+            if self.logger is not None:
+                self.logger.warning("scrcpy 帧流未就绪：%s", detail or "首帧超时")
             self.stop()
             return False
         return True

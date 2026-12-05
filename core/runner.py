@@ -237,10 +237,14 @@ def run_session(
         if mode == "run" and not ignore_sale_time:
             phase("等待开票")
             scheduler = Scheduler(cfg, logger, sleep_fn=sleep, sync_ntp=not mock)
-            try:
-                scheduler.sync_ntp()
-            except Exception:
-                pass
+            from datetime import datetime
+            from core.config_loader import sale_timezone
+
+            if cfg.show.sale_time > datetime.now(tz=sale_timezone()):
+                try:
+                    scheduler.sync_ntp()
+                except Exception:
+                    pass
             scheduler.wait_until_sale(
                 on_preheat=flow.preheat,
                 connect_check=lambda: getattr(device, "is_connected", lambda: True)(),

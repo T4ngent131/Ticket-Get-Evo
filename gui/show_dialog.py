@@ -20,6 +20,7 @@ from core.show_store import (
     config_to_form_dict,
     form_to_config_dict,
     load_saved_viewers,
+    parse_index_items,
     split_items,
 )
 from gui import theme as T
@@ -109,19 +110,24 @@ class ShowEditorDialog(tk.Toplevel):
         capture_bar.pack(fill="x", padx=T.PAD, pady=(0, T.PAD_S))
         self._btn_capture = Pill(
             capture_bar, "一键读取手机当前页", self.capture_current_page,
-            primary=True, width=152, height=28, font_size=T.SIZE_SMALL, master_bg=T.CARD_MUTED,
+            primary=True, width=142, height=28, font_size=T.SIZE_SMALL, master_bg=T.CARD_MUTED,
         )
         self._btn_capture.pack(side="left")
+        self._btn_pick_sku = Pill(
+            capture_bar, "从选票页点选格子", self.open_sku_picker,
+            width=126, height=28, font_size=T.SIZE_SMALL, master_bg=T.CARD_MUTED,
+        )
+        self._btn_pick_sku.pack(side="left", padx=(6, 0))
         self._capture_hint = tk.Label(
             capture_bar,
-            text="自动识别平台、演出名、开票时间与场次/票档",
+            text="自动识别演出信息，或打开选票页点选序号（零OCR）",
             bg=T.CARD_MUTED,
             fg=T.TEXT_MUTED,
             font=(T.FONT_FAMILY, T.SIZE_TINY),
-            wraplength=340,
+            wraplength=230,
             justify="left",
         )
-        self._capture_hint.pack(side="left", padx=(10, 0))
+        self._capture_hint.pack(side="left", padx=(8, 0))
 
         # 中部可滚动表单区
         outer = tk.Frame(self, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
@@ -198,7 +204,8 @@ class ShowEditorDialog(tk.Toplevel):
         )
         self._session_chips.pack(fill="x")
         self._vars["sessions"] = tk.StringVar(value=defaults["sessions"])
-        self._make_entry(body, self._vars["sessions"]).pack(fill="x", pady=(2, 8))
+        self._make_entry(body, self._vars["sessions"]).pack(fill="x", pady=(2, 4))
+        self._add_entry(body, "session_indices", "场次序号（零OCR直击，留空走文字，如 1）", defaults.get("session_indices", ""))
 
         # 目标票档 + 常用/抓取票档胶囊
         self._add_label(body, "目标票档（点选按优先级排序，也可手动补充）")
@@ -211,7 +218,8 @@ class ShowEditorDialog(tk.Toplevel):
         self._price_chips.set_selected(initial_prices)
         self._price_chips.pack(fill="x", pady=(2, 2))
         self._vars["prices"] = tk.StringVar(value=defaults["prices"])
-        self._make_entry(body, self._vars["prices"]).pack(fill="x", pady=(2, 8))
+        self._make_entry(body, self._vars["prices"]).pack(fill="x", pady=(2, 4))
+        self._add_entry(body, "price_indices", "票档序号（零OCR直击，留空走文字，如 4, 5）", defaults.get("price_indices", ""))
 
         # 常用观演人勾选 + 自动联动张数
         v_head = tk.Frame(body, bg=T.CARD)
@@ -418,6 +426,62 @@ class ShowEditorDialog(tk.Toplevel):
         self._btn_capture.set_enabled(True)
         self._capture_hint.configure(text=f"读取失败：{err}", fg=T.ERROR)
 
+    def open_sku_picker(self) -> None:
+        self._btn_pick_sku.set_enabled(False)
+        self._capture_hint.configure(text="正在读取手机选票页格子…", fg=T.TEXT_MUTED)
+        serial = str(self._vars["serial"].get()).strip() or self._default_serial
+        platform_label = str(self._vars["platform_label"].get())
+        platform = self._platform_map.get(platform_label, "damai")
+
+        def _worker() -> None:
+            try:
+                from gui.sku_picker import capture_sku_snapshot
+
+                snap = capture_sku_snapshot(serial, platform)
+                self.after(0, lambda: self._on_sku_snap_ok(snap))
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): self._on_sku_snap_err(e))
+
+        threading.Thread(target=_worker, name="capture-sku", daemon=True).start()
+
+    def _on_sku_snap_ok(self, snap) -> None:
+        self._btn_pick_sku.set_enabled(True)
+        if not snap.sessions and not snap.prices:
+            self._capture_hint.configure(text="未检测到场次/票档格子，请先在手机上点开大麦选票弹窗", fg=T.WARN)
+            return
+        from gui.sku_picker import SkuPickerDialog
+
+        try:
+            init_s = parse_index_items(str(self._vars["session_indices"].get()))
+        except ConfigError:
+            init_s = []
+        try:
+            init_p = parse_index_items(str(self._vars["price_indices"].get()))
+        except ConfigError:
+            init_p = []
+        self._capture_hint.configure(
+            text=f"已识别 {len(snap.sessions)} 个场次、{len(snap.prices)} 个票档格子", fg=T.OK
+        )
+        SkuPickerDialog(
+            self,
+            snap,
+            initial_sessions=init_s,
+            initial_prices=init_p,
+            on_apply=self._apply_sku_indices,
+        )
+
+    def _on_sku_snap_err(self, err: str) -> None:
+        self._btn_pick_sku.set_enabled(True)
+        self._capture_hint.configure(text=f"读取选票页失败：{err}", fg=T.ERROR)
+
+    def _apply_sku_indices(self, sessions: list[int], prices: list[int]) -> None:
+        self._vars["session_indices"].set(", ".join(str(i) for i in sessions))
+        self._vars["price_indices"].set(", ".join(str(i) for i in prices))
+        if sessions and not str(self._vars["sessions"].get()).strip():
+            self._vars["sessions"].set(", ".join(f"第{i}场" for i in sessions))
+        if prices and not str(self._vars["prices"].get()).strip():
+            self._vars["prices"].set(", ".join(f"第{i}档" for i in prices))
+
     def apply_extracted_page(self, page: ExtractedPage) -> None:
         """把识别结果回填到表单与候选胶囊。"""
         if page.platform and page.platform in self._platform_rev:
@@ -470,6 +534,8 @@ class ShowEditorDialog(tk.Toplevel):
             "sale_time": self._vars["sale_time"].get(),
             "sessions": self._vars["sessions"].get(),
             "prices": self._vars["prices"].get(),
+            "session_indices": self._vars["session_indices"].get(),
+            "price_indices": self._vars["price_indices"].get(),
             "quantity": self._vars["quantity"].get(),
             "viewers": self._vars["viewers"].get(),
             "fallback": self._vars["fallback"].get(),
