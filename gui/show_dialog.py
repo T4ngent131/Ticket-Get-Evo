@@ -129,6 +129,28 @@ class ShowEditorDialog(tk.Toplevel):
         )
         self._capture_hint.pack(side="left", padx=(8, 0))
 
+        # 联网搜索 / 分享链接直读辅助栏
+        web_bar = tk.Frame(self, bg=T.CARD_MUTED, highlightthickness=1, highlightbackground=T.BORDER, padx=12, pady=6)
+        web_bar.pack(fill="x", padx=T.PAD, pady=(0, T.PAD_S))
+        self._vars["web_query"] = tk.StringVar(value="")
+        web_entry = ModernEntry(web_bar, self._vars["web_query"], font_size=T.SIZE_SMALL)
+        web_entry.pack(side="left", fill="x", expand=True)
+        self._btn_web_search = Pill(
+            web_bar, "搜演出", self.open_web_search,
+            width=64, height=26, font_size=T.SIZE_TINY, master_bg=T.CARD_MUTED,
+        )
+        self._btn_web_search.pack(side="left", padx=(6, 0))
+        self._btn_web_fetch = Pill(
+            web_bar, "读链接", self.fetch_web_link,
+            width=64, height=26, font_size=T.SIZE_TINY, master_bg=T.CARD_MUTED,
+        )
+        self._btn_web_fetch.pack(side="left", padx=(4, 0))
+        self._btn_phone_open = Pill(
+            web_bar, "手机打开", self.open_link_on_phone,
+            width=72, height=26, font_size=T.SIZE_TINY, master_bg=T.CARD_MUTED,
+        )
+        self._btn_phone_open.pack(side="left", padx=(4, 0))
+
         # 中部可滚动表单区
         outer = tk.Frame(self, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
         outer.pack(fill="both", expand=True, padx=T.PAD)
@@ -481,6 +503,105 @@ class ShowEditorDialog(tk.Toplevel):
             self._vars["sessions"].set(", ".join(f"第{i}场" for i in sessions))
         if prices and not str(self._vars["prices"].get()).strip():
             self._vars["prices"].set(", ".join(f"第{i}档" for i in prices))
+
+    # ---------------------------------------------------------- 联网搜演出 / 读链接 / 手机直达
+    def open_web_search(self) -> None:
+        import webbrowser
+        from core.web_lookup import build_damai_search_url
+
+        kw = str(self._vars["web_query"].get()).strip() or str(self._vars["show_name"].get()).strip()
+        webbrowser.open(build_damai_search_url(kw))
+        self._capture_hint.configure(text="已在浏览器打开大麦搜索页，找到演出后复制链接点「读链接」或「手机打开」", fg=T.TEXT_MUTED)
+
+    def fetch_web_link(self) -> None:
+        from core.web_lookup import extract_damai_item_id, fetch_damai_detail_html
+
+        raw = str(self._vars["web_query"].get()).strip()
+        item_id = extract_damai_item_id(raw)
+        if not item_id:
+            self._capture_hint.configure(text="请先在输入框粘贴大麦演出链接或数字 ID", fg=T.WARN)
+            return
+        self._btn_web_fetch.set_enabled(False)
+        self._capture_hint.configure(text=f"正在读取演出 {item_id} 公开详情…", fg=T.TEXT_MUTED)
+
+        def _worker() -> None:
+            try:
+                info = fetch_damai_detail_html(item_id)
+                self.after(0, lambda: self._on_web_fetch_ok(info))
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): self._on_web_fetch_err(e))
+
+        threading.Thread(target=_worker, name="web-fetch", daemon=True).start()
+
+    def _on_web_fetch_ok(self, info) -> None:
+        self._btn_web_fetch.set_enabled(True)
+        if info.blocked:
+            self._capture_hint.configure(text=info.detail, fg=T.WARN)
+            return
+        hits = []
+        if info.show_name:
+            self._vars["show_name"].set(info.show_name)
+            hits.append("演出名")
+        if info.keyword:
+            self._vars["keyword"].set(info.keyword)
+            self._keyword_touched = True
+        if info.sale_time:
+            self._vars["sale_time"].set(info.sale_time)
+            hits.append("开票时间")
+        if info.sessions:
+            self._session_chips.set_items(info.sessions, selected=[info.sessions[0]])
+            self._vars["sessions"].set(info.sessions[0])
+            hits.append(f"{len(info.sessions)}个场次")
+        if info.prices:
+            self._price_chips.set_items(info.prices, selected=[info.prices[0]])
+            self._vars["prices"].set(info.prices[0])
+            hits.append(f"{len(info.prices)}个票档")
+        if hits:
+            msg = "联网已读取：" + "、".join(hits)
+            if not info.sessions or not info.prices:
+                msg += "（完整场次/票档可点「手机打开」自动读取）"
+            self._capture_hint.configure(text=msg, fg=T.OK)
+        else:
+            self._capture_hint.configure(text="网页未返回静态场次（动态加载），请点「手机打开」直接读取 App", fg=T.WARN)
+
+    def _on_web_fetch_err(self, err: str) -> None:
+        self._btn_web_fetch.set_enabled(True)
+        self._capture_hint.configure(text=f"联网读取失败：{err}", fg=T.ERROR)
+
+    def open_link_on_phone(self) -> None:
+        from core.web_lookup import extract_damai_item_id, open_damai_item_on_device
+
+        raw = str(self._vars["web_query"].get()).strip()
+        item_id = extract_damai_item_id(raw)
+        if not item_id:
+            self._capture_hint.configure(text="请先在输入框粘贴大麦演出链接或数字 ID", fg=T.WARN)
+            return
+        serial = str(self._vars["serial"].get()).strip() or self._default_serial
+        self._btn_phone_open.set_enabled(False)
+        self._capture_hint.configure(text=f"正在唤醒手机大麦打开演出 {item_id}…", fg=T.TEXT_MUTED)
+
+        def _worker() -> None:
+            try:
+                ok = open_damai_item_on_device(item_id, serial)
+                if ok:
+                    import time
+
+                    time.sleep(1.8)
+                    self.after(0, self._on_phone_opened)
+                else:
+                    self.after(0, lambda: self._on_phone_open_err("ADB 唤起大麦失败，请检查 USB 连接"))
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): self._on_phone_open_err(e))
+
+        threading.Thread(target=_worker, name="phone-open", daemon=True).start()
+
+    def _on_phone_opened(self) -> None:
+        self._btn_phone_open.set_enabled(True)
+        self.capture_current_page()
+
+    def _on_phone_open_err(self, err: str) -> None:
+        self._btn_phone_open.set_enabled(True)
+        self._capture_hint.configure(text=err, fg=T.ERROR)
 
     def apply_extracted_page(self, page: ExtractedPage) -> None:
         """把识别结果回填到表单与候选胶囊。"""
