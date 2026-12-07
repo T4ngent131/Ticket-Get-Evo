@@ -5,11 +5,14 @@ from __future__ import annotations
 import html
 import json
 import unittest
+from unittest.mock import patch
 
 from core.web_lookup import (
     build_damai_search_url,
     extract_damai_item_id,
+    is_clipboard_damai_hint,
     parse_damai_detail_html,
+    resolve_damai_item_id,
 )
 
 
@@ -53,6 +56,26 @@ class WebLookupTest(unittest.TestCase):
         raw_html = '<script>var url = "//detail.damai.cn/_____tmd_____/punish?x5secdata=123";</script>'
         info = parse_damai_detail_html(raw_html, item_id="12345678")
         self.assertTrue(info.blocked)
+
+    def test_clipboard_damai_hint_and_short_url_redirect(self) -> None:
+        self.assertTrue(is_clipboard_damai_hint("我在大麦发现了一个演出 https://t.damai.cn/abc123"))
+        self.assertFalse(is_clipboard_damai_hint("1234567890"))
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def geturl(self):
+                return "https://m.damai.cn/damai/detail/item.html?itemId=9988776655"
+
+            def read(self, *_args):
+                return b""
+
+        with patch("urllib.request.urlopen", return_value=_FakeResp()):
+            self.assertEqual(resolve_damai_item_id("快来看 https://t.damai.cn/abc123"), "9988776655")
 
 
 if __name__ == "__main__":

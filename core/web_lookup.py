@@ -23,6 +23,7 @@ from core.page_extractor import extract_keyword
 _PARAM_ID_RE = re.compile(r"(?:[?&#](?:id|itemId|projectId)=)(\d{6,16})", re.IGNORECASE)
 _PATH_ID_RE = re.compile(r"m\.damai\.cn/shows/(\d{6,16})\.html", re.IGNORECASE)
 _PURE_ID_RE = re.compile(r"^\s*(\d{7,16})\s*$")
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\]】）)]+", re.IGNORECASE)
 _DATA_DEFAULT_RE = re.compile(r'<input[^>]+id=["\']dataDefault["\'][^>]+value=["\']([^"\']+)["\']', re.IGNORECASE)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SALE_TIME_TEXT_RE = re.compile(r"(20\d{2}[-./年]\d{1,2}[-./月]\d{1,2}日?\s*\d{1,2}:\d{2}(?::\d{2})?)")
@@ -50,6 +51,48 @@ def extract_damai_item_id(text: str) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+def is_clipboard_damai_hint(text: str) -> bool:
+    """判断剪贴板文本是否像大麦分享链接/口令（避免把普通数字误当演出 ID）。"""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 500:
+        return False
+    if "damai" in raw.lower() or "大麦" in raw:
+        return bool(_URL_IN_TEXT_RE.search(raw) or extract_damai_item_id(raw))
+    return False
+
+
+def resolve_damai_item_id(text: str, timeout: float = 5.0) -> str | None:
+    """先本地提取 itemId；若为分享短链则追踪 HTTP 重定向展开提取。"""
+    direct = extract_damai_item_id(text)
+    if direct:
+        return direct
+    m_url = _URL_IN_TEXT_RE.search((text or "").strip())
+    if not m_url:
+        return None
+    url = m_url.group(0)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl() or ""
+            hit = extract_damai_item_id(final_url)
+            if hit:
+                return hit
+            body = resp.read(32768).decode("utf-8", "ignore")
+            if "_____tmd_____" in body or "/punish?" in body:
+                return None
+            return extract_damai_item_id(body)
+    except Exception:
+        return None
 
 
 def build_damai_search_url(keyword: str) -> str:
@@ -183,6 +226,33 @@ def open_damai_item_on_device(item_id: str, serial: str = "") -> bool:
     return res.returncode == 0
 
 
+def wait_damai_detail_ready(serial: str = "", timeout_s: float = 4.0) -> bool:
+    """轮询检测手机大麦详情页是否已渲染完成（替代固定 sleep），最多等 timeout_s。"""
+    import time
+    from core.device import Device
+
+    markers = ("立即购票", "立即预订", "特惠购票", "开售提醒", "想看", "场次", "票档")
+    try:
+        dev = Device(serial)
+        dev.connect()
+    except Exception:
+        time.sleep(min(1.5, timeout_s))
+        return False
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            cur = dev.raw.app_current() or {}
+            if cur.get("package") == "cn.damai":
+                texts = dev.current_texts()
+                if any(m in t for t in texts for m in markers):
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.15)
+    return False
+
+
 __all__ = [
     "WebShowInfo",
     "build_damai_detail_url",
@@ -190,6 +260,9 @@ __all__ = [
     "build_damai_search_url",
     "extract_damai_item_id",
     "fetch_damai_detail_html",
+    "is_clipboard_damai_hint",
     "open_damai_item_on_device",
     "parse_damai_detail_html",
+    "resolve_damai_item_id",
+    "wait_damai_detail_ready",
 ]

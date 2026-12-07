@@ -85,7 +85,19 @@ class ShowEditorDialog(tk.Toplevel):
         self._platform_rev: dict[str, str] = {}
 
         self._build_ui(defaults, is_edit=is_edit)
+        self._prefill_from_clipboard()
         self.grab_set()
+
+    def _prefill_from_clipboard(self) -> None:
+        try:
+            clip = str(self.clipboard_get() or "").strip()
+        except Exception:
+            return
+        from core.web_lookup import is_clipboard_damai_hint
+
+        if clip and not str(self._vars["web_query"].get()).strip() and is_clipboard_damai_hint(clip):
+            self._vars["web_query"].set(clip)
+            self._capture_hint.configure(text="已自动识别剪贴板大麦链接，可点「读链接」或「手机打开」", fg=T.ACCENT)
 
     def _build_ui(self, defaults: dict, *, is_edit: bool) -> None:
         head = tk.Frame(self, bg=T.BG)
@@ -514,18 +526,21 @@ class ShowEditorDialog(tk.Toplevel):
         self._capture_hint.configure(text="已在浏览器打开大麦搜索页，找到演出后复制链接点「读链接」或「手机打开」", fg=T.TEXT_MUTED)
 
     def fetch_web_link(self) -> None:
-        from core.web_lookup import extract_damai_item_id, fetch_damai_detail_html
-
         raw = str(self._vars["web_query"].get()).strip()
-        item_id = extract_damai_item_id(raw)
-        if not item_id:
-            self._capture_hint.configure(text="请先在输入框粘贴大麦演出链接或数字 ID", fg=T.WARN)
+        if not raw:
+            self._capture_hint.configure(text="请先在输入框粘贴大麦演出链接、短链或数字 ID", fg=T.WARN)
             return
         self._btn_web_fetch.set_enabled(False)
-        self._capture_hint.configure(text=f"正在读取演出 {item_id} 公开详情…", fg=T.TEXT_MUTED)
+        self._capture_hint.configure(text="正在解析链接并读取公开详情…", fg=T.TEXT_MUTED)
 
         def _worker() -> None:
             try:
+                from core.web_lookup import fetch_damai_detail_html, resolve_damai_item_id
+
+                item_id = resolve_damai_item_id(raw)
+                if not item_id:
+                    self.after(0, lambda: self._on_web_fetch_err("未能从链接中解析出大麦演出 ID（若为验证短链请直接用「手机打开」）"))
+                    return
                 info = fetch_damai_detail_html(item_id)
                 self.after(0, lambda: self._on_web_fetch_ok(info))
             except Exception as exc:
@@ -569,35 +584,58 @@ class ShowEditorDialog(tk.Toplevel):
         self._capture_hint.configure(text=f"联网读取失败：{err}", fg=T.ERROR)
 
     def open_link_on_phone(self) -> None:
-        from core.web_lookup import extract_damai_item_id, open_damai_item_on_device
-
         raw = str(self._vars["web_query"].get()).strip()
-        item_id = extract_damai_item_id(raw)
-        if not item_id:
-            self._capture_hint.configure(text="请先在输入框粘贴大麦演出链接或数字 ID", fg=T.WARN)
+        if not raw:
+            self._capture_hint.configure(text="请先在输入框粘贴大麦演出链接、短链或数字 ID", fg=T.WARN)
             return
         serial = str(self._vars["serial"].get()).strip() or self._default_serial
         self._btn_phone_open.set_enabled(False)
-        self._capture_hint.configure(text=f"正在唤醒手机大麦打开演出 {item_id}…", fg=T.TEXT_MUTED)
+        self._capture_hint.configure(text="正在解析链接并唤醒手机大麦…", fg=T.TEXT_MUTED)
 
         def _worker() -> None:
             try:
-                ok = open_damai_item_on_device(item_id, serial)
-                if ok:
-                    import time
+                import logging
+                import time
+                from core.device import Device
+                from core.driver import Driver
+                from core.selectors import load_selectors
+                from core.web_lookup import open_damai_item_on_device, resolve_damai_item_id, wait_damai_detail_ready
 
-                    time.sleep(1.8)
-                    self.after(0, self._on_phone_opened)
-                else:
+                item_id = resolve_damai_item_id(raw)
+                if not item_id:
+                    self.after(0, lambda: self._on_phone_open_err("未能解析出大麦演出 ID，请检查链接"))
+                    return
+                ok = open_damai_item_on_device(item_id, serial)
+                if not ok:
                     self.after(0, lambda: self._on_phone_open_err("ADB 唤起大麦失败，请检查 USB 连接"))
+                    return
+
+                wait_damai_detail_ready(serial, timeout_s=4.0)
+                page = capture_from_device(serial)
+                # 两段连读：若详情页收起了场次/票档，自动点开一次购票弹窗补读
+                if not page.sessions or not page.prices:
+                    try:
+                        dev = Device(serial)
+                        dev.connect()
+                        drv = Driver(dev, load_selectors("damai"), logging.getLogger("ticketbot.deeplink"))
+                        if drv.click_by_name("buy_button", timeout_ms=800).ok:
+                            time.sleep(0.65)
+                            sku_page = capture_from_device(serial)
+                            if not page.sessions and sku_page.sessions:
+                                page.sessions = sku_page.sessions
+                            if not page.prices and sku_page.prices:
+                                page.prices = sku_page.prices
+                    except Exception:
+                        pass
+                self.after(0, lambda: self._on_phone_opened_with_page(page))
             except Exception as exc:
                 self.after(0, lambda e=str(exc): self._on_phone_open_err(e))
 
         threading.Thread(target=_worker, name="phone-open", daemon=True).start()
 
-    def _on_phone_opened(self) -> None:
+    def _on_phone_opened_with_page(self, page: ExtractedPage) -> None:
         self._btn_phone_open.set_enabled(True)
-        self.capture_current_page()
+        self._on_capture_ok(page)
 
     def _on_phone_open_err(self, err: str) -> None:
         self._btn_phone_open.set_enabled(True)
