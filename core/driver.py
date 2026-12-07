@@ -495,6 +495,13 @@ class Driver:
             snap = self._get_frame_snapshot()
             if snap is not None and (snap.packages & {"com.eg.android.AlipayGphone", "com.tencent.mm"}):
                 return True
+            if snap is None:
+                try:
+                    cur = self.d.app_current() or {}
+                    if cur.get("package") in ("com.eg.android.AlipayGphone", "com.tencent.mm"):
+                        return True
+                except Exception:
+                    pass
         return False
 
     def detect_markers(self, names: list[str]) -> str | None:

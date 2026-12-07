@@ -37,7 +37,7 @@ def _exists_selectable(driver, text: str) -> bool:
     except TypeError:
         return bool(driver.exists_text(text))
 MAX_SESSION_RETRY = 5
-SUBMIT_SETTLE_S = 2.2
+SUBMIT_SETTLE_S = 3.2
 RISK_LIMIT = 3
 
 
@@ -210,6 +210,17 @@ class Flow:
         if count >= self.risk_limit:
             log_result(self.logger, "RISK_STOP 已触发风控保护停机，今天不要再用该号高频重试（累计 %d 次）", count)
             raise RiskControlError("风控保护停机：连续命中风控提示 3 次", count)
+
+    def _handle_congestion(self) -> bool:
+        """处理高并发瞬时拥堵弹窗：点掉重试按钮并安全退避，不计入 3 次硬风控停机。"""
+        hit = self.driver.marker_hit("congestion_markers")
+        if not hit:
+            return False
+        self.logger.warning("检测到并发拥堵提示「%s」，尝试点击重试", hit)
+        if self.driver.exists_by_name("congestion_retry_button"):
+            self.driver.click_by_name("congestion_retry_button", timeout_ms=400)
+        self._sleep(max(0.3, self._retry_interval_s()))
+        return True
 
     def _takeover(self, reason: str, message: str = "") -> None:
         """需要人工接管：统一抛 TakeoverRequired 交给 main 处理。"""
@@ -512,6 +523,7 @@ class Flow:
                         self.logger.info("已按序号选场次：%s（零OCR）", tag)
                         self._record(State.SELECT_SESSION, start, True, f"session={tag}")
                         return State.SELECT_PRICE
+                    self._handle_congestion()
                 self._sleep(interval)
 
         for session in self._session_candidates():
@@ -575,6 +587,7 @@ class Flow:
                         self.logger.info("已按序号选票档：%s（零OCR）", tag)
                         self._record(State.SELECT_PRICE, start, True, f"price={tag}")
                         return self._after_price_selected()
+                    self._handle_congestion()
                 self._sleep(interval)
             self._record(State.SELECT_PRICE, start, False, f"price_indices={price_indices}")
             raise SoldOutError("所有候选票档序号均不可用（售罄/置灰）")
@@ -850,6 +863,9 @@ class Flow:
                 if self.driver.has_marker("seat_page_markers"):
                     self._record(State.SUBMIT, start, False, "seat")
                     self._takeover("seat", "提交后出现选座页")
+                if self._handle_congestion():
+                    deadline = max(deadline, self._now() + 1.5)
+                    continue
             if self._now() >= deadline:
                 break
             self._sleep(0.06)

@@ -139,13 +139,29 @@ def build_device(cfg, *, mock: bool, serial: str = ""):
 
 
 def _run_leak_then_flow(driver, cfg, flow, logger: logging.Logger, sleep) -> int:
-    found = run_leak(driver, cfg, flow, logger, sleep_fn=sleep)
-    if not found:
-        result_log(logger, "SOLD_OUT 捡漏结束，未发现可购票")
-        return EXIT_SOLD_OUT
-    flow.run_from_buying()
-    result_log(logger, "SUCCESS 已到待付款页")
-    return EXIT_OK
+    from datetime import datetime
+    from core.config_loader import sale_timezone
+
+    deadline = datetime.now(tz=sale_timezone()).timestamp() + float(cfg.strategy.leak_duration_min) * 60.0
+    while datetime.now(tz=sale_timezone()).timestamp() < deadline:
+        found = run_leak(driver, cfg, flow, logger, sleep_fn=sleep)
+        if not found:
+            result_log(logger, "SOLD_OUT 捡漏结束，未发现可购票")
+            return EXIT_SOLD_OUT
+        try:
+            flow.run_from_buying()
+            result_log(logger, "SUCCESS 已到待付款页")
+            return EXIT_OK
+        except SoldOutError as exc:
+            logger.info("本轮捡漏进选票页后仍无目标票（%s），退回详情页继续盯防", exc)
+            try:
+                if driver.exists_by_name("confirm_button"):
+                    driver.press_back()
+            except Exception:
+                pass
+            sleep(max(2.0, float(cfg.strategy.leak_interval_s)))
+    result_log(logger, "SOLD_OUT 捡漏结束，未发现可购票")
+    return EXIT_SOLD_OUT
 
 
 def run_session(

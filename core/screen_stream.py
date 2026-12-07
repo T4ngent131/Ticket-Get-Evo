@@ -69,6 +69,7 @@ class ScrcpyScreenStream:
         self._latest_rgb: Any = None
         self._latest_at: float = 0.0
         self._stop_event = threading.Event()
+        self._connected_event = threading.Event()
         self._ready_event = threading.Event()
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
@@ -95,6 +96,13 @@ class ScrcpyScreenStream:
         prefix = [adb, "-s", self.serial] if self.serial else [adb]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            # 清理可能残留的旧 scrcpy.Server，避免 localabstract:scrcpy 冲突
+            subprocess.run(
+                [*prefix, "shell", "pkill -f scrcpy.Server"],
+                capture_output=True,
+                timeout=3,
+                creationflags=flags,
+            )
             push = subprocess.run(
                 [*prefix, "push", str(server_path), REMOTE_SERVER_PATH],
                 capture_output=True,
@@ -135,6 +143,7 @@ class ScrcpyScreenStream:
             return False
 
         self._stop_event.clear()
+        self._connected_event.clear()
         self._ready_event.clear()
         self._thread = threading.Thread(
             target=self._decode_loop,
@@ -143,8 +152,9 @@ class ScrcpyScreenStream:
             daemon=True,
         )
         self._thread.start()
-        got_first = self._ready_event.wait(timeout=max(0.2, wait_first_frame_s))
-        if not got_first and not self._alive:
+        # 只要 TCP 通道连上且服务端未退出即视为就绪；静止画面下首帧会在 UI 一动时立即到达
+        connected = self._connected_event.wait(timeout=max(0.4, wait_first_frame_s))
+        if not connected and not self._alive:
             detail = ""
             if self._proc is not None and self._proc.poll() is not None and self._proc.stdout is not None:
                 try:
@@ -152,7 +162,7 @@ class ScrcpyScreenStream:
                 except Exception:
                     detail = ""
             if self.logger is not None:
-                self.logger.warning("scrcpy 帧流未就绪：%s", detail or "首帧超时")
+                self.logger.warning("scrcpy 帧流未就绪：%s", detail or "连接超时")
             self.stop()
             return False
         return True
@@ -178,6 +188,7 @@ class ScrcpyScreenStream:
             return
         self._sock = sock
         self._alive = True
+        self._connected_event.set()
         try:
             codec = av.CodecContext.create("h264", "r")
             while not self._stop_event.is_set():
