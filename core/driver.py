@@ -368,6 +368,36 @@ class Driver:
                     pass
         return None
 
+    def _find_snapshot_point(
+        self,
+        *,
+        resource_id: str = "",
+        texts: tuple[str, ...] | list[str] = (),
+    ) -> tuple[int, int, str] | None:
+        """在 frame() 上下文中直接从已解析的控件树快照提取可点坐标，省去远程 RPC。"""
+        if self._frame_depth <= 0:
+            return None
+        snap = self._get_frame_snapshot()
+        if snap is None:
+            return None
+        from core.pixel_probe import parse_bounds_tuple
+
+        if resource_id:
+            for node in snap.nodes:
+                if node.resource_id == resource_id and node.enabled:
+                    bt = parse_bounds_tuple(node.bounds)
+                    if bt is not None:
+                        return (bt[0] + bt[2]) // 2, (bt[1] + bt[3]) // 2, f"frame_rid:{resource_id}"
+        for text in texts:
+            if not text:
+                continue
+            for node in snap.nodes:
+                if (node.text == text or node.content_desc == text) and node.enabled:
+                    bt = parse_bounds_tuple(node.bounds)
+                    if bt is not None:
+                        return (bt[0] + bt[2]) // 2, (bt[1] + bt[3]) // 2, f"frame_text:{text}"
+        return None
+
     def click_by_name(self, name: str, timeout_ms: int = CLICK_TIMEOUT_MS) -> StepResult:
         """点击 selectors 里的一个逻辑控件。
 
@@ -383,6 +413,13 @@ class Driver:
         attempts = self._attempts(name)
         if not attempts:
             return StepResult(False, self._elapsed(start), "empty_selector")
+        click_fn = getattr(self.device, "click_point", None)
+        if self._frame_depth > 0 and callable(click_fn):
+            selector = self.selectors.get(name)
+            hit = self._find_snapshot_point(resource_id=selector.resource_id, texts=selector.texts)
+            if hit is not None and click_fn(hit[0], hit[1]):
+                self.invalidate_frame()
+                return StepResult(True, self._elapsed(start), hit[2])
         obj, matched = self._find(attempts, timeout_ms)
         if obj is None:
             selector = self.selectors.get(name)
@@ -406,6 +443,12 @@ class Driver:
         start = time.perf_counter()
         if not text:
             return StepResult(False, self._elapsed(start), "empty_text")
+        click_fn = getattr(self.device, "click_point", None)
+        if self._frame_depth > 0 and callable(click_fn):
+            hit = self._find_snapshot_point(texts=(text,))
+            if hit is not None and click_fn(hit[0], hit[1]):
+                self.invalidate_frame()
+                return StepResult(True, self._elapsed(start), hit[2])
         attempts = [{"text": text}, {"textMatches": _exact_regex(text)}]
         obj, matched = self._find(attempts, timeout_ms)
         if obj is None:
@@ -565,6 +608,50 @@ class Driver:
             return None
         return checked
 
+    def is_viewer_checked(self, name: str) -> bool | None:
+        """判断指定观演人当前是否已勾选（同帧行坐标带匹配 checkbox，读不到返回 None）。"""
+        if not name:
+            return None
+        snap = self._ensure_snapshot()
+        if snap is None:
+            return None
+        from core.pixel_probe import parse_bounds_tuple
+
+        target_bt: tuple[int, int, int, int] | None = None
+        for node in snap.nodes:
+            if node.text == name or node.content_desc == name:
+                if node.checked in ("true", "false"):
+                    return node.checked == "true"
+                target_bt = parse_bounds_tuple(node.bounds)
+                if target_bt is not None:
+                    break
+        if target_bt is None or target_bt == (0, 0, 100, 100):
+            return None
+
+        ty = (target_bt[1] + target_bt[3]) // 2
+        tol = max(30, (target_bt[3] - target_bt[1]) // 2)
+        scope_id = self.selectors.get("viewer_checkbox").resource_id if "viewer_checkbox" in self.selectors else ""
+
+        best_dist: int | None = None
+        best_checked: bool | None = None
+        for node in snap.nodes:
+            if node.checked not in ("true", "false"):
+                continue
+            if scope_id and node.resource_id != scope_id:
+                continue
+            cb_bt = parse_bounds_tuple(node.bounds)
+            if cb_bt is None:
+                continue
+            cb_cy = (cb_bt[1] + cb_bt[3]) // 2
+            dist = abs(cb_cy - ty)
+            overlaps = cb_bt[1] <= target_bt[3] and cb_bt[3] >= target_bt[1]
+            if not overlaps and dist > tol:
+                continue
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_checked = node.checked == "true"
+        return best_checked
+
     # ------------------------------------------------------------ 容器序号定位
     def _ensure_snapshot(self) -> PageSnapshot | None:
         snap = self._get_frame_snapshot()
@@ -684,6 +771,14 @@ class Driver:
                 ok = bool(fn())
                 self.invalidate_frame()
                 return ok
+        return False
+
+    def scroll_down(self, scale: float = 0.55) -> bool:
+        """向下滚动当前列表并失效帧快照。"""
+        fn = getattr(self.device, "scroll_down", None)
+        if callable(fn) and bool(fn(scale=scale)):
+            self.invalidate_frame()
+            return True
         return False
 
 

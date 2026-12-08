@@ -213,7 +213,9 @@ def fetch_damai_detail_html(item_id: str, timeout: float = 8.0) -> WebShowInfo:
 
 def open_damai_item_on_device(item_id: str, serial: str = "") -> bool:
     """通过 ADB 唤起手机端大麦 App 直接打开指定 itemId 演出详情页。"""
-    adb = shutil.which("adb") or "adb"
+    from core.device import resolve_adb_exe
+
+    adb = resolve_adb_exe()
     prefix = [adb, "-s", serial.strip()] if serial.strip() else [adb]
     uri = build_damai_mobile_url(item_id)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

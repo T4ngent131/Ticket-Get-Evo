@@ -37,6 +37,8 @@ def _exists_selectable(driver, text: str) -> bool:
     except TypeError:
         return bool(driver.exists_text(text))
 MAX_SESSION_RETRY = 5
+BUY_WAIT_S = 1.2
+MAX_VIEWER_SCROLL = 3
 SUBMIT_SETTLE_S = 3.2
 RISK_LIMIT = 3
 
@@ -296,13 +298,13 @@ class Flow:
                 pass
 
     # ------------------------------------------------------------ 主流程
-    def run(self) -> FlowResult:
+    def run(self, *, stop_stream_on_exit: bool = True) -> FlowResult:
         """从 WAITING 开始跑完整状态机。"""
         self._enter(State.WAITING)
         self._record(State.WAITING, time.perf_counter(), True, "sale_time_reached")
-        return self.run_from_buying()
+        return self.run_from_buying(stop_stream_on_exit=stop_stream_on_exit)
 
-    def run_from_buying(self) -> FlowResult:
+    def run_from_buying(self, *, stop_stream_on_exit: bool = True) -> FlowResult:
         """从 BUYING 开始跑后续状态机（--leak-only 与捡漏切回也走这里）。"""
         try:
             state = self._buying()
@@ -322,13 +324,14 @@ class Flow:
                 else:  # pragma: no cover - 防御
                     raise SoldOutError(f"状态机进入未知状态 {state}")
         finally:
-            device = getattr(self.driver, "device", None)
-            stop_stream = getattr(device, "stop_screen_stream", None)
-            if callable(stop_stream):
-                try:
-                    stop_stream()
-                except Exception:
-                    pass
+            if stop_stream_on_exit:
+                device = getattr(self.driver, "device", None)
+                stop_stream = getattr(device, "stop_screen_stream", None)
+                if callable(stop_stream):
+                    try:
+                        stop_stream()
+                    except Exception:
+                        pass
 
     def _finish_success(self) -> FlowResult:
         log_result(self.logger, "SUCCESS 已进入待付款页，脚本停止，请立即手动付款")
@@ -358,13 +361,18 @@ class Flow:
             attempt += 1
             self.attempts = attempt
             self._risk_seen.clear()  # 进入新一轮尝试才允许风控计数 +1
+            did_click = False
+            used_cached_point = False
+            congestion_hit = False
             try:
                 if attempt == 1 and self._cached_buy_point is not None and callable(getattr(self.driver, "click_point", None)):
                     # 首轮已有预热坐标时直接抢点，省去 ~450ms 的 pre-click XML 抓取
+                    used_cached_point = True
                     result = self.driver.click_point(*self._cached_buy_point, label="cached_buy_point")
                     if not result.ok:
                         last_detail = result.detail or "buy_button_not_found"
                     else:
+                        did_click = True
                         self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
                         last_detail = "clicked"
                 else:
@@ -385,8 +393,10 @@ class Flow:
                             disp = disp_fn() if callable(disp_fn) else None
                             probe_warm = is_warm_action_button(rgb, *self._cached_buy_point, screen_size=disp)
                     if probe_warm is True:
+                        used_cached_point = True
                         result = self.driver.click_point(*self._cached_buy_point, label="pixel_buy_point")
                         if result.ok:
+                            did_click = True
                             self.logger.info("像素探测命中亮色按钮并点击 (+%dms, %s)", result.elapsed_ms, result.detail)
                             last_detail = "clicked"
                         else:
@@ -400,15 +410,21 @@ class Flow:
                                 return State.SUCCESS
                             if takeover in ("slider", "seat"):
                                 self._takeover(takeover, "BUYING 阶段检测到接管页面")
+                            congestion_text = self.driver.marker_hit("congestion_markers")
                             not_started = self.driver.has_marker("not_started_markers")
 
-                        if not_started:
+                        if congestion_text:
+                            self._handle_congestion()
+                            congestion_hit = True
+                            last_detail = f"congestion:{congestion_text}"
+                        elif not_started:
                             last_detail = "not_started"
                         else:
                             result = self.driver.click_by_name("buy_button", timeout_ms=500)
                             if not result.ok:
                                 last_detail = result.detail or "buy_button_not_found"
                             else:
+                                did_click = True
                                 if "ocr" in (result.detail or ""):
                                     self._remember_ocr_point("buy", "buy_button")
                                 self.logger.info("点击购票触发成功 (+%dms, %s)", result.elapsed_ms, result.detail)
@@ -421,18 +437,26 @@ class Flow:
                 last_detail = f"error:{exc}"
                 self.logger.warning("BUYING 第 %d 次尝试异常：%s", attempt, exc)
 
-            # 点击后快速轮询判断页面去向（每 25ms 检查一次，最多 ~0.8 秒）
+            # 仅在真正点击成功时轮询跳页（最多 BUY_WAIT_S=1.2s）；未开售/未点中只做 1 次轻量检查避免空等
             next_state = None
-            ready_at = self._now() + 0.8
-            while next_state is None and self._now() < ready_at:
-                next_state = self._classify_after_buy()
-                if next_state is None:
+            if did_click:
+                ready_at = self._now() + BUY_WAIT_S
+                while next_state is None and self._now() < ready_at:
+                    next_state = self._classify_after_buy()
+                    if next_state is not None:
+                        break
+                    if self._handle_congestion():
+                        congestion_hit = True
+                        ready_at = max(ready_at, self._now() + 0.8)
+                        continue
                     self._sleep(0.025)
+            else:
+                next_state = self._classify_after_buy()
             if next_state is not None:
                 self._record(State.BUYING, start, True, f"attempt={attempt} {last_detail}")
                 return next_state
 
-            if attempt == 1 and self._cached_buy_point is not None:
+            if attempt == 1 and used_cached_point and not congestion_hit:
                 self._cached_buy_point = None
                 self._forget_point("buy", "buy_button")
 
@@ -530,7 +554,12 @@ class Flow:
             for try_index in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
                 cached_pt = self._point_cache.get(self._point_cache_key("session", session)) if try_index == 0 else None
                 with _driver_frame(self.driver):
-                    selectable = _exists_selectable(self.driver, session)
+                    self._check_risk()
+                    if self.driver.marker_hit("congestion_markers"):
+                        congestion = True
+                    else:
+                        congestion = False
+                        selectable = _exists_selectable(self.driver, session)
                     in_sku = selectable or self.driver.exists_by_name("session_option") or self.driver.exists_by_name("confirm_button")
                     if selectable:
                         result = self.driver.click_text(session, timeout_ms=500)
@@ -564,6 +593,9 @@ class Flow:
                         self.logger.warning("场次「%s」点击失败（%s）", session, result.detail)
                     else:
                         self.logger.warning("场次「%s」不存在或已置灰", session)
+                if congestion:
+                    self._handle_congestion()
+                    continue
                 self._sleep(interval)
         self._record(State.SELECT_SESSION, start, False, "no_available_session")
         raise SoldOutError("所有候选场次均不可选（售罄/置灰），未找到可购票场次")
@@ -608,7 +640,12 @@ class Flow:
                             return self._after_price_selected()
                         self._forget_point("price", price)
                     with _driver_frame(self.driver):
-                        selectable = _exists_selectable(self.driver, price)
+                        self._check_risk()
+                        if self.driver.marker_hit("congestion_markers"):
+                            congestion = True
+                        else:
+                            congestion = False
+                            selectable = _exists_selectable(self.driver, price)
                         in_sku_page = selectable or self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
                         sold_out_page = (not selectable) and (not in_sku_page) and self.driver.has_marker("sold_out_markers")
                         if sold_out_page:
@@ -636,6 +673,9 @@ class Flow:
                             self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
                         else:
                             self.logger.warning("票档「%s」不存在或不可选", price)
+                    if congestion:
+                        self._handle_congestion()
+                        continue
                     self._sleep(interval)
                 # 当前场次组合试满，fallback 时回退重挑下一场次
                 if self.cfg.target.fallback and session_index < len(sessions) - 1:
@@ -730,25 +770,33 @@ class Flow:
         started = self._now()
         deadline = started + timeout_s
         while True:
+            congestion_text = None
             with _driver_frame(self.driver):
                 if self.driver.has_marker("payment_page_markers"):
                     return "payment"
                 if self.driver.has_marker("slider_markers"):
                     return "slider"
-                if (
-                    self.driver.marker_hit("risk_markers")
-                    or self.driver.has_marker("viewer_section_markers")
-                    or self.driver.selected_viewer_count() is not None
-                    or any(self.driver.exists_text(n) for n in self.cfg.viewers if n)
-                ):
-                    return None
-                # 若超过 0.6s 仍停在选票页（confirm_button 还在），说明点确定未跳转，清缓存并快速退出避免白等 2.5s
-                if (self._now() - started) >= 0.6 and self.driver.exists_by_name("confirm_button"):
-                    for s in self.cfg.target.sessions:
-                        self._forget_point("session", s)
-                    for p in self.cfg.target.prices:
-                        self._forget_point("price", p)
-                    return "stuck_sku"
+                congestion_text = self.driver.marker_hit("congestion_markers")
+                if not congestion_text:
+                    if (
+                        self.driver.marker_hit("risk_markers")
+                        or self.driver.has_marker("viewer_section_markers")
+                        or self.driver.selected_viewer_count() is not None
+                        or any(self.driver.exists_text(n) for n in self.cfg.viewers if n)
+                    ):
+                        return None
+                    # 若超过 0.6s 仍停在选票页（confirm_button 还在），说明点确定未跳转，清缓存并快速退出避免白等 2.5s
+                    if (self._now() - started) >= 0.6 and self.driver.exists_by_name("confirm_button"):
+                        for s in self.cfg.target.sessions:
+                            self._forget_point("session", s)
+                        for p in self.cfg.target.prices:
+                            self._forget_point("price", p)
+                        return "stuck_sku"
+            if congestion_text:
+                self._handle_congestion()
+                started = self._now()
+                deadline = max(deadline, started + 1.5)
+                continue
             if self._now() >= deadline:
                 return None
             self._sleep(0.04)
@@ -774,13 +822,32 @@ class Flow:
                 self._record(State.SELECT_VIEWER, start, True, f"viewers={count} (preselected)")
                 return State.SUBMIT
 
-            for name in self.cfg.viewers:
-                if name and self.driver.exists_text(name):
-                    result = self.driver.click_text(name, timeout_ms=500)
-                    if not result.ok:
-                        self.logger.warning("观演人「%s」点击失败（%s）", name, result.detail)
-                else:
-                    self.logger.warning("观演人「%s」不在当前页面", name)
+        seen: set[str] = set()
+        self._click_visible_viewers(list(self.cfg.viewers), seen)
+        missing = [n for n in self.cfg.viewers if n and n not in seen]
+        if missing and callable(getattr(self.driver, "scroll_down", None)):
+            try:
+                prev_texts = tuple(self.driver.current_texts())
+            except Exception:
+                prev_texts = ()
+            for _ in range(MAX_VIEWER_SCROLL):
+                if not missing or not self.driver.scroll_down():
+                    break
+                self._sleep(0.15)
+                self._click_visible_viewers(missing, seen)
+                missing = [n for n in self.cfg.viewers if n and n not in seen]
+                if not missing:
+                    break
+                try:
+                    cur_texts = tuple(self.driver.current_texts())
+                except Exception:
+                    cur_texts = ()
+                if cur_texts and cur_texts == prev_texts:
+                    self.logger.info("观演人列表已滑到底部，停止继续下滑")
+                    break
+                prev_texts = cur_texts
+        for name in missing:
+            self.logger.warning("观演人「%s」不在当前页面", name)
         self._sleep(0.02)
 
         count = self.driver.selected_viewer_count()
@@ -807,11 +874,36 @@ class Flow:
         self._record(State.SELECT_VIEWER, start, True, f"viewers={count}")
         return State.SUBMIT
 
+    def _is_viewer_checked(self, name: str) -> bool | None:
+        fn = getattr(self.driver, "is_viewer_checked", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(name)
+        except Exception:
+            return None
+
+    def _click_visible_viewers(self, target_names: list[str], seen: set[str]) -> None:
+        with _driver_frame(self.driver):
+            for name in target_names:
+                if not name or not self.driver.exists_text(name):
+                    continue
+                seen.add(name)
+                if self._is_viewer_checked(name) is True:
+                    self.logger.info("观演人「%s」已勾选，跳过避免反选", name)
+                    continue
+                result = self.driver.click_text(name, timeout_ms=500)
+                if not result.ok:
+                    self.logger.warning("观演人「%s」点击失败（%s）", name, result.detail)
+
     def _reclick_viewers(self) -> None:
-        for name in self.cfg.viewers:
-            if name and self.driver.exists_text(name):
-                self.driver.click_text(name, timeout_ms=500)
-                self._sleep(0.05)
+        with _driver_frame(self.driver):
+            for name in self.cfg.viewers:
+                if name and self.driver.exists_text(name):
+                    if self._is_viewer_checked(name) is True:
+                        continue
+                    self.driver.click_text(name, timeout_ms=500)
+                    self._sleep(0.05)
 
     # ------------------------------------------------------------ 提交
     def _submit(self) -> State:

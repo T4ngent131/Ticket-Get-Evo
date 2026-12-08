@@ -172,15 +172,16 @@ def warmup_ocr() -> str:
     engine = _get_rapidocr()
     if engine is None:
         return "none"
-    if not _RAPID_WARMED:
-        try:
-            import numpy as np
+    with _RAPID_LOCK:
+        if not _RAPID_WARMED:
+            try:
+                import numpy as np
 
-            dummy = np.zeros((160, 320, 3), dtype=np.uint8)
-            engine(dummy)
-            _RAPID_WARMED = True
-        except Exception:
-            pass
+                dummy = np.zeros((160, 320, 3), dtype=np.uint8)
+                engine(dummy)
+                _RAPID_WARMED = True
+            except Exception:
+                pass
     return _RAPID_PROVIDER
 
 

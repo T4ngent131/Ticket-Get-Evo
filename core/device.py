@@ -66,9 +66,14 @@ def parse_adb_devices_output(stdout: str) -> list[AdbDeviceInfo]:
     return devices
 
 
+def resolve_adb_exe() -> str:
+    """优先使用打包内置 ADB（ADBUTILS_ADB_PATH），其次系统 PATH。"""
+    return os.environ.get("ADBUTILS_ADB_PATH", "").strip() or shutil.which("adb") or "adb"
+
+
 def list_adb_devices(timeout: float = 2.0) -> list[AdbDeviceInfo]:
     """调用 `adb devices -l` 获取当前连接设备列表（失败返回空列表）。"""
-    adb_exe = os.environ.get("ADBUTILS_ADB_PATH", "").strip() or shutil.which("adb") or "adb"
+    adb_exe = resolve_adb_exe()
     kwargs: dict = {
         "capture_output": True,
         "text": True,
@@ -309,6 +314,18 @@ class Device:
         except Exception:
             try:
                 self.raw.swipe(0.5, 0.3, 0.5, 0.75)
+                return True
+            except Exception:
+                return False
+
+    def scroll_down(self, scale: float = 0.55) -> bool:
+        """在当前页向上滑动手指以向下浏览列表内容，失败返回 False。"""
+        try:
+            self.raw.swipe_ext("up", scale=scale)
+            return True
+        except Exception:
+            try:
+                self.raw.swipe(0.5, 0.72, 0.5, 0.30)
                 return True
             except Exception:
                 return False

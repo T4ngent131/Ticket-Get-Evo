@@ -149,7 +149,7 @@ def _run_leak_then_flow(driver, cfg, flow, logger: logging.Logger, sleep) -> int
             result_log(logger, "SOLD_OUT 捡漏结束，未发现可购票")
             return EXIT_SOLD_OUT
         try:
-            flow.run_from_buying()
+            flow.run_from_buying(stop_stream_on_exit=False)
             result_log(logger, "SUCCESS 已到待付款页")
             return EXIT_OK
         except SoldOutError as exc:
@@ -195,6 +195,7 @@ def run_session(
 
     sleep = make_sleep(stop_ev)
     wait_human = make_wait_human(stop_ev, human_ev, logger, on_takeover)
+    device = None
     driver = None
     cfg = None
 
@@ -220,17 +221,6 @@ def run_session(
             result_log(logger, "PRECHECK_OK 自检通过")
             return EXIT_OK
 
-        if not mock:
-            def _warmup() -> None:
-                try:
-                    from core.ocr import warmup_ocr
-
-                    warmup_ocr()
-                except Exception:
-                    pass
-
-            threading.Thread(target=_warmup, name="ocr-warmup", daemon=True).start()
-
         if cfg.human.launch_scrcpy and not mock:
             try_launch_scrcpy(logger)
 
@@ -244,6 +234,8 @@ def run_session(
         )
 
         if mode == "leak":
+            if not mock:
+                flow._warmup_media_async()
             phase("捡漏")
             return _run_leak_then_flow(driver, cfg, flow, logger, sleep)
 
@@ -269,7 +261,7 @@ def run_session(
 
         phase("抢票")
         try:
-            flow.run()
+            flow.run(stop_stream_on_exit=False)
         except SoldOutError as exc:
             result_log(logger, "SOLD_OUT %s", exc)
             should_leak = auto_leak or (ask_leak_fn() if ask_leak_fn is not None else False)
@@ -311,3 +303,11 @@ def run_session(
 
         logger.error("未预期异常：%s\n%s", exc, traceback.format_exc())
         return EXIT_OTHER
+    finally:
+        if device is not None:
+            stop_stream = getattr(device, "stop_screen_stream", None)
+            if callable(stop_stream):
+                try:
+                    stop_stream()
+                except Exception:
+                    pass

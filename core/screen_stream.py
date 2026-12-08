@@ -38,7 +38,9 @@ def find_scrcpy_server() -> Path | None:
 
 
 def _adb_exe() -> str:
-    return shutil.which("adb") or "adb"
+    from core.device import resolve_adb_exe
+
+    return resolve_adb_exe()
 
 
 def _free_port() -> int:
@@ -223,18 +225,22 @@ class ScrcpyScreenStream:
                 pass
             self._sock = None
 
-    def latest_rgb(self, max_age_s: float = 0.6):
-        """返回最新 RGB numpy 数组（无数据时返回 None）。"""
+    def latest_rgb(self, max_age_s: float | None = 0.6, *, allow_static: bool = True):
+        """返回最新 RGB numpy 数组（无数据时返回 None）。
+
+        当隧道存活且 allow_static=True 时，静止画面（无新 H.264 帧推送）仍可复用最后一帧。
+        """
         with self._lock:
             if self._latest_rgb is None:
                 return None
-            if (time.monotonic() - self._latest_at) > max_age_s:
-                return None
+            if not (allow_static and self.is_alive()) and max_age_s is not None:
+                if (time.monotonic() - self._latest_at) > max_age_s:
+                    return None
             return self._latest_rgb.copy()
 
-    def latest_image(self, max_age_s: float = 0.6):
+    def latest_image(self, max_age_s: float | None = 0.6, *, allow_static: bool = True):
         """返回最新 PIL.Image.Image（耗时 < 2ms；无有效帧返回 None）。"""
-        rgb = self.latest_rgb(max_age_s=max_age_s)
+        rgb = self.latest_rgb(max_age_s=max_age_s, allow_static=allow_static)
         if rgb is None:
             return None
         from PIL import Image

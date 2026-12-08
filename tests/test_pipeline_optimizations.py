@@ -1,0 +1,310 @@
+"""核心 UI 自动化链路优化单元测试：BUYING 时序、快照直击、观演人下滑、scrcpy 静止帧、流生命周期与 ADB 解析。"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from core.device import resolve_adb_exe
+from core.driver import Driver
+from core.flow import BUY_WAIT_S, Flow, State
+from core.screen_stream import ScrcpyScreenStream, _adb_exe
+from core.selectors import Selector, Selectors
+from core.web_lookup import open_damai_item_on_device
+from tests.test_flow_mock import FakeDriver, _logger, make_cfg
+
+
+class _Clock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.t = start
+
+    def now(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.t += max(0.0, float(s))
+
+
+class BuyingTimingAndCongestionTest(unittest.TestCase):
+    def test_buying_waits_up_to_1_2s_for_slow_page_transition(self) -> None:
+        self.assertEqual(BUY_WAIT_S, 1.2)
+        clock = _Clock(100.0)
+        click_at: list[float] = []
+
+        class _SlowJumpDriver(FakeDriver):
+            def click_by_name(self, name: str, timeout_ms: int = 500):
+                res = super().click_by_name(name, timeout_ms=timeout_ms)
+                if name == "buy_button" and res.ok:
+                    click_at.append(clock.now())
+                return res
+
+            def exists_text(self, text: str) -> bool:
+                if click_at and (clock.now() - click_at[0]) >= 0.95:
+                    self.page = "session"
+                return super().exists_text(text)
+
+        drv = _SlowJumpDriver()
+        cfg = make_cfg(retry_timeout_s=3)
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        next_state = flow._buying()
+        self.assertEqual(next_state, State.SELECT_SESSION)
+        self.assertEqual(flow.attempts, 1)
+
+    def test_not_started_skips_1_2s_spin_wait(self) -> None:
+        clock = _Clock(100.0)
+        sleeps: list[float] = []
+
+        def _sleep(s: float) -> None:
+            sleeps.append(s)
+            clock.sleep(s)
+
+        drv = FakeDriver(not_started=True)
+
+        class _OpenAfterTwoAttempts(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(not_started=True)
+                self.calls = 0
+
+            def has_marker(self, name: str) -> bool:
+                if name == "not_started_markers":
+                    self.calls += 1
+                    if self.calls >= 2:
+                        self.not_started = False
+                return super().has_marker(name)
+
+        drv = _OpenAfterTwoAttempts()
+        cfg = make_cfg(retry_interval_ms=300, retry_timeout_s=5)
+        flow = Flow(drv, cfg, _logger(), sleep_fn=_sleep, now_fn=clock.now)
+        next_state = flow._buying()
+        self.assertEqual(next_state, State.SELECT_SESSION)
+        self.assertNotIn(0.025, sleeps)
+        self.assertLess(clock.now() - 100.0, 0.8)
+
+    def test_wait_viewer_page_handles_congestion_without_stuck_sku(self) -> None:
+        clock = _Clock(100.0)
+
+        class _CongestionThenOrderDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.page = "price"
+                self.congested = True
+                self.retry_clicks = 0
+
+            def marker_hit(self, name: str) -> str | None:
+                if name == "congestion_markers" and self.congested:
+                    return "前方拥堵"
+                return None
+
+            def exists_by_name(self, name: str) -> bool:
+                if name == "congestion_retry_button" and self.congested:
+                    return True
+                if name == "confirm_button" and self.page == "price":
+                    return True
+                return super().exists_by_name(name)
+
+            def click_by_name(self, name: str, timeout_ms: int = 500):
+                if name == "congestion_retry_button" and self.congested:
+                    self.retry_clicks += 1
+                    self.congested = False
+                    self.page = "order"
+                    from core.driver import StepResult
+
+                    return StepResult(True, 10, "congestion_retry")
+                return super().click_by_name(name, timeout_ms=timeout_ms)
+
+        drv = _CongestionThenOrderDriver()
+        cfg = make_cfg()
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        res = flow._wait_viewer_page(timeout_s=1.0)
+        self.assertIsNone(res)
+        self.assertEqual(drv.retry_clicks, 1)
+        self.assertEqual(flow.risk_count, 0)
+
+
+class DriverSnapshotAndViewerTest(unittest.TestCase):
+    def test_frame_snapshot_direct_click_avoids_rpc(self) -> None:
+        xml = (
+            "<hierarchy>"
+            '<node text="立即提交" bounds="[100,2000][900,2140]" enabled="true" clickable="true"/>'
+            '<node text="张三" bounds="[120,600][400,660]" enabled="true" clickable="true"/>'
+            "</hierarchy>"
+        )
+
+        class _Raw:
+            def __init__(self) -> None:
+                self.queries = 0
+
+            def dump_hierarchy(self, compressed: bool = True) -> str:
+                return xml
+
+            def __call__(self, **_kwargs):
+                self.queries += 1
+                raise AssertionError("should not fall back to RPC when snapshot hits")
+
+        class _Dev:
+            def __init__(self) -> None:
+                self.raw = _Raw()
+                self.clicks: list[tuple[int, int]] = []
+
+            def click_point(self, x: int, y: int) -> bool:
+                self.clicks.append((x, y))
+                return True
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {"submit_order_button": Selector(name="submit_order_button", texts=("立即提交",))},
+        )
+        dev = _Dev()
+        drv = Driver(dev, selectors, logging.getLogger("test.snap"), enable_ocr_fallback=False)
+        with drv.frame():
+            res1 = drv.click_by_name("submit_order_button", timeout_ms=0)
+            res2 = drv.click_text("张三", timeout_ms=0)
+        self.assertTrue(res1.ok)
+        self.assertTrue(res2.ok)
+        self.assertEqual(dev.clicks, [(500, 2070), (260, 630)])
+        self.assertEqual(dev.raw.queries, 0)
+
+    def test_is_viewer_checked_and_scroll_down_finds_offscreen_viewer(self) -> None:
+        xml_page1 = (
+            "<hierarchy>"
+            '<node text="张三" bounds="[120,600][300,660]" enabled="true"/>'
+            '<node resource-id="cn.damai:id/checkbox" checked="true" bounds="[900,600][980,660]" enabled="true"/>'
+            '<node text="王五" bounds="[120,760][300,820]" enabled="true"/>'
+            '<node resource-id="cn.damai:id/checkbox" checked="false" bounds="[900,760][980,820]" enabled="true"/>'
+            "</hierarchy>"
+        )
+        xml_page2 = (
+            "<hierarchy>"
+            '<node text="李四" bounds="[120,600][300,660]" enabled="true"/>'
+            '<node resource-id="cn.damai:id/checkbox" checked="false" bounds="[900,600][980,660]" enabled="true"/>'
+            "</hierarchy>"
+        )
+
+        class _ScrollRaw:
+            def __init__(self) -> None:
+                self.page = 1
+
+            def dump_hierarchy(self, compressed: bool = True) -> str:
+                return xml_page1 if self.page == 1 else xml_page2
+
+            def swipe_ext(self, direction: str, scale: float = 0.55) -> None:
+                if direction == "up":
+                    self.page = 2
+
+        class _ScrollDev:
+            def __init__(self) -> None:
+                self.raw = _ScrollRaw()
+
+            def scroll_down(self, scale: float = 0.55) -> bool:
+                self.raw.swipe_ext("up", scale=scale)
+                return True
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {"viewer_checkbox": Selector(name="viewer_checkbox", resource_id="cn.damai:id/checkbox")},
+        )
+        drv = Driver(_ScrollDev(), selectors, logging.getLogger("test.viewer"), enable_ocr_fallback=False)
+        self.assertTrue(drv.is_viewer_checked("张三"))
+        self.assertFalse(drv.is_viewer_checked("王五"))
+        self.assertTrue(drv.scroll_down())
+        self.assertFalse(drv.is_viewer_checked("李四"))
+
+    def test_flow_select_viewer_scrolls_and_skips_already_checked(self) -> None:
+        clock = _Clock(100.0)
+
+        class _ViewerScrollDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(quantity=2, viewer_count=1)
+                self.page = "order"
+                self.scrolled = 0
+                self.checked_state = {"张三": True, "李四": False}
+
+            def _texts(self) -> set[str]:
+                if self.page == "order":
+                    visible = {"张三"} if self.scrolled == 0 else {"李四"}
+                    return visible | {"提交订单", "选择观演人"}
+                return super()._texts()
+
+            def is_viewer_checked(self, name: str) -> bool | None:
+                return self.checked_state.get(name)
+
+            def scroll_down(self, scale: float = 0.55) -> bool:
+                self.scrolled += 1
+                return True
+
+            def click_text(self, text: str, timeout_ms: int = 500):
+                res = super().click_text(text, timeout_ms=timeout_ms)
+                if res.ok and text in self.checked_state:
+                    self.checked_state[text] = not self.checked_state[text]
+                    self.viewer_count = sum(1 for v in self.checked_state.values() if v)
+                return res
+
+        drv = _ViewerScrollDriver()
+        cfg = make_cfg(quantity=2, viewers=["张三", "李四"])
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        next_state = flow._select_viewer()
+        self.assertEqual(next_state, State.SUBMIT)
+        self.assertEqual(drv.scrolled, 1)
+        self.assertEqual(drv.clicks, ["李四"])
+
+
+class ScrcpyStaticAndAdbTest(unittest.TestCase):
+    def test_scrcpy_static_frame_kept_when_alive(self) -> None:
+        stream = ScrcpyScreenStream("serial-1")
+        stream._latest_rgb = np.zeros((10, 10, 3), dtype=np.uint8)
+        stream._latest_at = time.monotonic() - 5.0
+        stream._alive = True
+
+        self.assertIsNotNone(stream.latest_rgb(max_age_s=0.6))
+        self.assertIsNone(stream.latest_rgb(max_age_s=0.6, allow_static=False))
+        stream._alive = False
+        self.assertIsNone(stream.latest_rgb(max_age_s=0.6))
+
+    def test_flow_stop_stream_on_exit_flag(self) -> None:
+        class _StreamFakeDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.stopped = 0
+
+                class _D:
+                    pass
+
+                self.device = _D()
+                self.device.stop_screen_stream = self._stop
+
+            def _stop(self) -> None:
+                self.stopped += 1
+
+        drv1 = _StreamFakeDriver()
+        drv1.page = "payment"
+        flow1 = Flow(drv1, make_cfg(), _logger())
+        flow1.run_from_buying(stop_stream_on_exit=False)
+        self.assertEqual(drv1.stopped, 0)
+
+        drv2 = _StreamFakeDriver()
+        drv2.page = "payment"
+        flow2 = Flow(drv2, make_cfg(), _logger())
+        flow2.run_from_buying(stop_stream_on_exit=True)
+        self.assertEqual(drv2.stopped, 1)
+
+    def test_resolve_adb_exe_prefers_env_across_modules(self) -> None:
+        with patch.dict(os.environ, {"ADBUTILS_ADB_PATH": r"D:\custom\adb.exe"}):
+            self.assertEqual(resolve_adb_exe(), r"D:\custom\adb.exe")
+            self.assertEqual(_adb_exe(), r"D:\custom\adb.exe")
+            with patch("subprocess.run") as mock_run:
+                mock_run.return_value.returncode = 0
+                self.assertTrue(open_damai_item_on_device("12345678"))
+                cmd = mock_run.call_args[0][0]
+                self.assertEqual(cmd[0], r"D:\custom\adb.exe")
+
+
+if __name__ == "__main__":
+    unittest.main()
