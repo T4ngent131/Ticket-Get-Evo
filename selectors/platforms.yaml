@@ -21,7 +21,7 @@ platforms:
     status: "skeleton"
   maoyan:
     display_name: "猫眼"
-    package: ""                # TODO: 待真机抓取
+    package: "com.sankuai.movie" # verified: 2026-12-08 @V1914A
     selectors_file: "maoyan.yaml"
     flow_profile: "seat_first" # 多数演出必经选座
     status: "skeleton"

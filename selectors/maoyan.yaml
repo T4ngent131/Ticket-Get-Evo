@@ -1,9 +1,10 @@
 # 猫眼 selectors 骨架
 # status: skeleton（仅骨架，控件未回填，不能实抢）
 # 回填方法：真机停在该平台对应页面 → python tools/dump_ui.py → 回填 resource_id / texts，见 README「抓控件并回填 selectors」
+# verified: 2026-12-08 详情页(MRN) @V1914A/com.sankuai.movie
 buy_button:
-  resource_id: ""      # TODO: 待真机抓取，当前留空（点击返回 not_found，不抛异常）
-  texts: []
+  resource_id: ""      # TODO: 猫眼详情页为 MRN 渲染，无稳定 resource_id，走 texts 匹配
+  texts: ["特惠选座"]
 session_option:
   resource_id: ""      # TODO: 待真机抓取
 price_option:
