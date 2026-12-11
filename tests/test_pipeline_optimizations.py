@@ -347,5 +347,73 @@ class FrameDiffGatingTest(unittest.TestCase):
         self.assertGreaterEqual(drv.frame_reads, 4)
 
 
+class PaymentDetectionAndFrameReuseTest(unittest.TestCase):
+    def test_payment_marker_detects_alipay_and_cashier_even_with_systemui_snapshot(self) -> None:
+        sysui_xml = '<hierarchy><node package="com.android.systemui" text="21:02" bounds="[0,0][100,50]"/></hierarchy>'
+
+        class _Raw:
+            def __init__(self, pkg: str, act: str) -> None:
+                self.pkg = pkg
+                self.act = act
+
+            def dump_hierarchy(self, compressed: bool = True) -> str:
+                return sysui_xml
+
+            def app_current(self) -> dict[str, str]:
+                return {"package": self.pkg, "activity": self.act}
+
+        class _Dev:
+            def __init__(self, pkg: str, act: str) -> None:
+                self.raw = _Raw(pkg, act)
+
+        selectors = Selectors("damai", Path("damai.yaml"), {"payment_page_markers": Selector("payment_page_markers", texts=("立即支付",))})
+
+        drv_alipay = Driver(_Dev("com.eg.android.AlipayGphone", ".AlipayLogin"), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
+        with drv_alipay.frame():
+            self.assertTrue(drv_alipay.has_marker("payment_page_markers"))
+
+        drv_msp = Driver(_Dev("cn.damai", "com.alipay.android.msp.ui.views.MspContainerActivity"), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
+        with drv_msp.frame():
+            self.assertTrue(drv_msp.has_marker("payment_page_markers"))
+
+        drv_order = Driver(_Dev("cn.damai", ".trade.order.DmOrderConfirmActivity"), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
+        with drv_order.frame():
+            self.assertFalse(drv_order.has_marker("payment_page_markers"))
+
+    def test_frame_reuse_fresh_s_avoids_duplicate_dump_until_invalidated(self) -> None:
+        xml = '<hierarchy><node text="立即提交" bounds="[100,2000][900,2140]" enabled="true"/></hierarchy>'
+
+        class _Raw:
+            def __init__(self) -> None:
+                self.dumps = 0
+
+            def dump_hierarchy(self, compressed: bool = True) -> str:
+                self.dumps += 1
+                return xml
+
+        class _Dev:
+            def __init__(self) -> None:
+                self.raw = _Raw()
+
+            def click_point(self, _x: int, _y: int) -> bool:
+                return True
+
+        selectors = Selectors("damai", Path("damai.yaml"), {"submit_order_button": Selector("submit_order_button", texts=("立即提交",))})
+        dev = _Dev()
+        drv = Driver(dev, selectors, logging.getLogger("test.reuse"), enable_ocr_fallback=False)
+
+        with drv.frame():
+            self.assertTrue(drv.exists_by_name("submit_order_button"))
+        with drv.frame(reuse_fresh_s=0.35):
+            self.assertTrue(drv.exists_by_name("submit_order_button"))
+        self.assertEqual(dev.raw.dumps, 1)
+
+        with drv.frame(reuse_fresh_s=0.35):
+            self.assertTrue(drv.click_by_name("submit_order_button").ok)
+        with drv.frame(reuse_fresh_s=0.35):
+            self.assertTrue(drv.exists_by_name("submit_order_button"))
+        self.assertEqual(dev.raw.dumps, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

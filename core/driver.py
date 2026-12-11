@@ -19,6 +19,8 @@ from core.selectors import Selectors
 
 CLICK_TIMEOUT_MS = 500
 POLL_MS = 30
+PAYMENT_PACKAGES = frozenset({"com.eg.android.AlipayGphone", "com.tencent.mm", "com.unionpay"})
+PAYMENT_ACTIVITY_KEYWORDS = ("mspcontainer", "cashier", "alipay", "wxpay", "payactivity", "payment")
 
 
 @dataclass
@@ -150,6 +152,9 @@ class Driver:
         self._frame_depth = 0
         self._frame_snapshot: PageSnapshot | None = None
         self._frame_tried = False
+        self._last_snapshot: PageSnapshot | None = None
+        self._frame_app_current: dict[str, Any] | None = None
+        self._frame_app_current_tried = False
         self._enable_ocr_fallback = enable_ocr_fallback
         self._ocr_finder = ocr_finder
         self._ocr_cache: tuple[float, list] | None = None
@@ -157,12 +162,22 @@ class Driver:
 
     # ------------------------------------------------------------ 单帧快照
     @contextmanager
-    def frame(self) -> Iterator[None]:
+    def frame(self, *, reuse_fresh_s: float = 0.0) -> Iterator[None]:
         """在同一轮检测内缓存一次 dump_hierarchy()，把 20+ 次 RPC 压成 1 次。"""
         self._frame_depth += 1
         if self._frame_depth == 1:
-            self._frame_snapshot = None
-            self._frame_tried = False
+            self._frame_app_current = None
+            self._frame_app_current_tried = False
+            if (
+                reuse_fresh_s > 0
+                and self._last_snapshot is not None
+                and (self._monotonic() - self._last_snapshot.captured_at) <= reuse_fresh_s
+            ):
+                self._frame_snapshot = self._last_snapshot
+                self._frame_tried = True
+            else:
+                self._frame_snapshot = None
+                self._frame_tried = False
         try:
             yield
         finally:
@@ -170,11 +185,16 @@ class Driver:
             if self._frame_depth == 0:
                 self._frame_snapshot = None
                 self._frame_tried = False
+                self._frame_app_current = None
+                self._frame_app_current_tried = False
 
     def invalidate_frame(self) -> None:
         """页面发生操作后立即失效快照，避免读到脏状态。"""
         self._frame_snapshot = None
         self._frame_tried = False
+        self._last_snapshot = None
+        self._frame_app_current = None
+        self._frame_app_current_tried = False
 
     def _dump_hierarchy_fast(self) -> str | None:
         try:
@@ -195,6 +215,8 @@ class Driver:
             xml = self._dump_hierarchy_fast()
             if xml:
                 self._frame_snapshot = _parse_hierarchy(xml, self._monotonic())
+                if self._frame_snapshot is not None:
+                    self._last_snapshot = self._frame_snapshot
         return self._frame_snapshot
 
     # ------------------------------------------------------------ 底层工具
@@ -530,21 +552,33 @@ class Driver:
             return []
         return self.selectors.texts(name)
 
+    def _get_app_current(self) -> dict[str, Any]:
+        if self._frame_depth > 0 and self._frame_app_current_tried:
+            return self._frame_app_current or {}
+        try:
+            fn = getattr(self.d, "app_current", None)
+            cur = (fn() or {}) if callable(fn) else {}
+        except Exception:
+            cur = {}
+        if self._frame_depth > 0:
+            self._frame_app_current_tried = True
+            self._frame_app_current = cur
+        return cur
+
     def has_marker(self, name: str) -> bool:
-        """当前页是否出现某个标记集合里的任一文字（付款页同步识别支付宝/微信包名）。"""
+        """当前页是否出现某个标记集合里的任一文字（付款页同步识别支付宝/微信/收银台包名与 Activity）。"""
+        if name == "payment_page_markers":
+            cur = self._get_app_current()
+            pkg = str(cur.get("package") or "")
+            act = str(cur.get("activity") or "").lower()
+            if pkg in PAYMENT_PACKAGES or any(kw in act for kw in PAYMENT_ACTIVITY_KEYWORDS):
+                return True
         if self.page_contains_any(self.marker_texts(name)) is not None:
             return True
         if name == "payment_page_markers":
             snap = self._get_frame_snapshot()
-            if snap is not None and (snap.packages & {"com.eg.android.AlipayGphone", "com.tencent.mm"}):
+            if snap is not None and (snap.packages & PAYMENT_PACKAGES):
                 return True
-            if snap is None:
-                try:
-                    cur = self.d.app_current() or {}
-                    if cur.get("package") in ("com.eg.android.AlipayGphone", "com.tencent.mm"):
-                        return True
-                except Exception:
-                    pass
         return False
 
     def detect_markers(self, names: list[str]) -> str | None:

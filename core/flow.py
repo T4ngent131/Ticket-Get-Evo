@@ -24,10 +24,17 @@ from core.flow_hooks import BaseFlowHooks, build_hooks
 from core.takeover import beep as default_beep
 from core.takeover import detect_takeover, wait_human as default_wait_human
 
-def _driver_frame(driver):
+def _driver_frame(driver, *, reuse_fresh_s: float = 0.0):
     """兼容真实 Driver.frame() 与测试 FakeDriver。"""
     frame_fn = getattr(driver, "frame", None)
-    return frame_fn() if callable(frame_fn) else nullcontext()
+    if not callable(frame_fn):
+        return nullcontext()
+    if reuse_fresh_s > 0:
+        try:
+            return frame_fn(reuse_fresh_s=reuse_fresh_s)
+        except TypeError:
+            pass
+    return frame_fn()
 
 
 def _exists_selectable(driver, text: str) -> bool:
@@ -729,7 +736,8 @@ class Flow:
 
         seat_first 时人工选完座位并点到订单页，wait_human 返回后从 SELECT_VIEWER 继续（不是直接 SUCCESS）。
         """
-        seat_marker = self.hooks.after_price_selected(self.driver)
+        with _driver_frame(self.driver):
+            seat_marker = self.hooks.after_price_selected(self.driver)
         if seat_marker == "seat":
             self._handle_seat_page()
             return State.SELECT_VIEWER
@@ -762,7 +770,8 @@ class Flow:
                     )
                 self._sleep(0.05)
         self._last_confirm_frame = self._capture_live_rgb()
-        result = self.driver.click_by_name("confirm_button", timeout_ms=600)
+        with _driver_frame(self.driver, reuse_fresh_s=0.35):
+            result = self.driver.click_by_name("confirm_button", timeout_ms=600)
         if not result.ok:
             try:
                 path = self.driver.screenshot("confirm_failed")
@@ -852,14 +861,13 @@ class Flow:
             self._takeover("viewer_confirm", "点击确定后仍停留在选票页（可能该票档已售罄/缺货），请人工确认")
 
         # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选；合并单帧减少 RPC
-        with _driver_frame(self.driver):
+        seen: set[str] = set()
+        with _driver_frame(self.driver, reuse_fresh_s=0.35):
             count = self.driver.selected_viewer_count()
             if count == quantity:
                 self._record(State.SELECT_VIEWER, start, True, f"viewers={count} (preselected)")
                 return State.SUBMIT
-
-        seen: set[str] = set()
-        self._click_visible_viewers(list(self.cfg.viewers), seen)
+            self._click_visible_viewers(list(self.cfg.viewers), seen)
         missing = [n for n in self.cfg.viewers if n and n not in seen]
         if missing and callable(getattr(self.driver, "scroll_down", None)):
             try:
@@ -886,7 +894,8 @@ class Flow:
             self.logger.warning("观演人「%s」不在当前页面", name)
         self._sleep(0.02)
 
-        count = self.driver.selected_viewer_count()
+        with _driver_frame(self.driver):
+            count = self.driver.selected_viewer_count()
         if count is None:
             if self.hooks.viewer_count_missing() == "continue":
                 self.logger.warning("该平台读不到已勾选人数，按 profile 约定仅告警继续（quantity=%d）", quantity)
@@ -947,7 +956,7 @@ class Flow:
         self._enter(State.SUBMIT)
 
         # 提交前断言：观演人数、风控标记、提交按钮三件事都要过（§9.3，不可跳过）；同帧内直接点击提交按钮省掉一次 XML 抓取
-        with _driver_frame(self.driver):
+        with _driver_frame(self.driver, reuse_fresh_s=0.35):
             required = self.hooks.viewer_required(self.driver)
             count = self.driver.selected_viewer_count()
             if required and count is None:

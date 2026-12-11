@@ -211,6 +211,14 @@ def run_session(
         phase("连接设备")
         device = build_device(cfg, mock=mock, serial=(serial or "").strip() or cfg.device.serial)
         driver = Driver(device, selectors, logger)
+        if not mock and mode != "precheck":
+            start_stream = getattr(device, "start_screen_stream", None)
+            if callable(start_stream):
+                threading.Thread(
+                    target=lambda: start_stream(logger),
+                    name="ticketbot-early-stream",
+                    daemon=True,
+                ).start()
 
         phase("自检")
         result = run_precheck(device, driver, cfg, logger, sync_ntp=not mock)
