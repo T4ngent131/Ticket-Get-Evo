@@ -1,6 +1,6 @@
 [project]
 name = "ticket-get"
-version = "1.1.6"
+version = "1.1.7"
 description = "Ticket-Get · 真机半自动抢票助手"
 readme = "README.md"
 requires-python = ">=3.10"

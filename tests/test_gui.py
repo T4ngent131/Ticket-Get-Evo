@@ -501,6 +501,46 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(self.window.selected_serial, "RFC12345")
         self.assertIn("Pixel 8", self.window.badge_device._text)
 
+    def test_pill_survives_spurious_leave_and_cancels_outside_release(self) -> None:
+        from types import SimpleNamespace
+        from gui.widgets import Pill
+
+        clicked: list[int] = []
+        pill = Pill(self.window, "测试按钮", lambda: clicked.append(1), width=120, height=32)
+        pill.pack()
+        self.window.update()
+
+        pill._on_press()
+        pill._on_leave()
+        pill._on_release(SimpleNamespace(x=20, y=15))
+        self.assertEqual(clicked, [1])
+
+        pill._on_press()
+        pill._on_release(SimpleNamespace(x=-10, y=15))
+        self.assertEqual(clicked, [1])
+
+    def test_show_editor_dialog_mousewheel_scrolls(self) -> None:
+        from types import SimpleNamespace
+        from gui.show_dialog import ShowEditorDialog
+
+        dlg = ShowEditorDialog(self.window, self.window.store)
+        try:
+            dlg.update()
+            top0, _ = dlg._form_canvas.yview()
+            self.assertEqual(top0, 0.0)
+
+            dlg._on_wheel_fn(SimpleNamespace(delta=-120))
+            dlg.update()
+            top1, _ = dlg._form_canvas.yview()
+            self.assertGreater(top1, 0.0)
+
+            dlg._on_wheel_fn(SimpleNamespace(delta=-40))
+            dlg.update()
+            top2, _ = dlg._form_canvas.yview()
+            self.assertGreater(top2, top1)
+        finally:
+            dlg.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

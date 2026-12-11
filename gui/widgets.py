@@ -166,7 +166,6 @@ class Pill(tk.Canvas):
 
     def _on_leave(self, _event=None) -> None:
         self._hover = False
-        self._pressed = False
         self._draw()
 
     def _on_press(self, _event=None) -> None:
@@ -401,17 +400,19 @@ class ScrollFrame(tk.Frame):
 
     def __init__(self, master, bg: str = T.BG, **kwargs):
         super().__init__(master, bg=bg, **kwargs)
-        self._canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        self._canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, yscrollincrement=20)
         self._canvas.pack(side="left", fill="both", expand=True)
         self._bar = SlimScrollbar(self, command=self._canvas.yview, trough_bg=bg)
         self._bar.pack(side="right", fill="y")
         self._canvas.configure(yscrollcommand=self._on_scroll)
         self.body = tk.Frame(self._canvas, bg=bg)
         self._window = self._canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self._wheel_active = False
         self.body.bind("<Configure>", self._sync)
         self._canvas.bind("<Configure>", self._resize)
         self._canvas.bind("<Enter>", self._bind_wheel)
         self._canvas.bind("<Leave>", self._unbind_wheel)
+        self.winfo_toplevel().bind("<MouseWheel>", self._on_wheel, add="+")
 
     def _sync(self, _event=None) -> None:
         self._canvas.configure(scrollregion=self._canvas.bbox("all"))
@@ -424,13 +425,22 @@ class ScrollFrame(tk.Frame):
         self._bar.set(first, last)
 
     def _bind_wheel(self, _event=None) -> None:
-        self._canvas.bind_all("<MouseWheel>", self._on_wheel)
+        self._wheel_active = True
 
     def _unbind_wheel(self, _event=None) -> None:
-        self._canvas.unbind_all("<MouseWheel>")
+        self._wheel_active = False
 
     def _on_wheel(self, event) -> None:
-        self._canvas.yview_scroll(int(-event.delta / 120), "units")
+        if not self._wheel_active or not self.winfo_exists():
+            return
+        top, bottom = self._canvas.yview()
+        if top <= 0.0 and bottom >= 1.0:
+            return
+        delta = getattr(event, "delta", 0) or 0
+        if delta == 0:
+            return
+        step = int(-delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        self._canvas.yview_scroll(step * 2, "units")
 
 
 def _has_font() -> bool:

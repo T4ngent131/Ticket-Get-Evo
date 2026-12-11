@@ -86,7 +86,13 @@ class ShowEditorDialog(tk.Toplevel):
 
         self._build_ui(defaults, is_edit=is_edit)
         self._prefill_from_clipboard()
-        self.grab_set()
+        self.update_idletasks()
+        self.lift()
+        self.focus_force()
+        try:
+            self.grab_set()
+        except Exception:
+            pass
 
     def _prefill_from_clipboard(self) -> None:
         try:
@@ -120,13 +126,15 @@ class ShowEditorDialog(tk.Toplevel):
         # 顶部一键读取手机当前页
         capture_bar = tk.Frame(self, bg=T.CARD_MUTED, highlightthickness=1, highlightbackground=T.BORDER, padx=12, pady=8)
         capture_bar.pack(fill="x", padx=T.PAD, pady=(0, T.PAD_S))
+        btn_row = tk.Frame(capture_bar, bg=T.CARD_MUTED)
+        btn_row.pack(fill="x")
         self._btn_capture = Pill(
-            capture_bar, "一键读取手机当前页", self.capture_current_page,
+            btn_row, "一键读取手机当前页", self.capture_current_page,
             primary=True, width=142, height=28, font_size=T.SIZE_SMALL, master_bg=T.CARD_MUTED,
         )
         self._btn_capture.pack(side="left")
         self._btn_pick_sku = Pill(
-            capture_bar, "从选票页点选格子", self.open_sku_picker,
+            btn_row, "从选票页点选格子", self.open_sku_picker,
             width=126, height=28, font_size=T.SIZE_SMALL, master_bg=T.CARD_MUTED,
         )
         self._btn_pick_sku.pack(side="left", padx=(6, 0))
@@ -136,10 +144,10 @@ class ShowEditorDialog(tk.Toplevel):
             bg=T.CARD_MUTED,
             fg=T.TEXT_MUTED,
             font=(T.FONT_FAMILY, T.SIZE_TINY),
-            wraplength=230,
+            wraplength=480,
             justify="left",
         )
-        self._capture_hint.pack(side="left", padx=(8, 0))
+        self._capture_hint.pack(anchor="w", pady=(6, 0))
 
         # 联网搜索 / 分享链接直读辅助栏
         web_bar = tk.Frame(self, bg=T.CARD_MUTED, highlightthickness=1, highlightbackground=T.BORDER, padx=12, pady=6)
@@ -167,22 +175,35 @@ class ShowEditorDialog(tk.Toplevel):
         outer = tk.Frame(self, bg=T.CARD, highlightthickness=1, highlightbackground=T.BORDER)
         outer.pack(fill="both", expand=True, padx=T.PAD)
 
-        canvas = tk.Canvas(outer, bg=T.CARD, highlightthickness=0, bd=0)
+        canvas = tk.Canvas(outer, bg=T.CARD, highlightthickness=0, bd=0, yscrollincrement=20)
         scrollbar = SlimScrollbar(outer, command=canvas.yview, trough_bg=T.CARD)
         body = tk.Frame(canvas, bg=T.CARD)
-        body.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def _sync_scrollregion(_e=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        body.bind("<Configure>", _sync_scrollregion)
         win_id = canvas.create_window((0, 0), window=body, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(win_id, width=e.width), _sync_scrollregion()))
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True, padx=12, pady=10)
         scrollbar.pack(side="right", fill="y")
+        self._form_canvas = canvas
+        self._sync_scrollregion = _sync_scrollregion
+        self.after_idle(_sync_scrollregion)
 
         def _on_wheel(event) -> None:
-            canvas.yview_scroll(int(-event.delta / 120), "units")
+            top, bottom = canvas.yview()
+            if top <= 0.0 and bottom >= 1.0:
+                return
+            delta = getattr(event, "delta", 0) or 0
+            if delta == 0:
+                return
+            step = int(-delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            canvas.yview_scroll(step * 2, "units")
 
-        outer.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_wheel))
-        outer.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
-        self.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>") if e.widget is self else None)
+        self._on_wheel_fn = _on_wheel
+        self.bind("<MouseWheel>", _on_wheel)
 
         # 平台选择（ModernSelect）
         registry = load_platform_registry()
@@ -683,6 +704,8 @@ class ShowEditorDialog(tk.Toplevel):
         else:
             self._adv_toggle.set_text("▸ 高级策略设置（默认参数已可用）")
             self._adv_frame.pack_forget()
+        if hasattr(self, "_sync_scrollregion"):
+            self.after_idle(self._sync_scrollregion)
 
     def build_payload(self) -> dict:
         platform_label = str(self._vars["platform_label"].get())
