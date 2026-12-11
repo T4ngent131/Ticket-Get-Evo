@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 
 from core.ocr import warmup_ocr
-from core.pixel_probe import frame_diff_ratio, is_sku_card_available, is_warm_action_button
+from core.pixel_probe import frame_diff_ratio, is_sku_card_available, is_warm_action_button, match_template_roi
 from core.screen_stream import find_scrcpy_server
 
 
@@ -41,6 +41,23 @@ class PixelProbeTest(unittest.TestCase):
         # 通体浅灰置灰 -> False
         gray = np.full((100, 100, 3), 210, dtype=np.uint8)
         self.assertFalse(is_sku_card_available(gray, (10, 10, 90, 90)))
+
+    def test_match_template_roi_finds_and_scales(self) -> None:
+        rng = np.random.default_rng(42)
+        frame = rng.integers(0, 80, size=(200, 100, 3), dtype=np.uint8)
+        tmpl = np.zeros((20, 30, 3), dtype=np.uint8)
+        tmpl[:, :, 0] = 240
+        tmpl[5:15, 10:20, 1] = 220
+        frame[120:140, 40:70] = tmpl  # center (55, 130)
+
+        hit = match_template_roi(frame, tmpl, roi=(0.2, 0.5, 0.9, 0.9), threshold=0.9, screen_size=(1080, 2340))
+        self.assertIsNotNone(hit)
+        cx, cy, score = hit
+        self.assertGreater(score, 0.95)
+        self.assertAlmostEqual(cx, round(55 * 1080 / 100), delta=2)
+        self.assertAlmostEqual(cy, round(130 * 2340 / 200), delta=2)
+        # Wrong ROI should miss
+        self.assertIsNone(match_template_roi(frame, tmpl, roi=(0.0, 0.0, 0.5, 0.4), threshold=0.9))
 
 
 class ScreenStreamAndOcrTest(unittest.TestCase):

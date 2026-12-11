@@ -183,6 +183,11 @@ class ScrcpyScreenStream:
         if server_path is None:
             return False
         try:
+            import numpy  # noqa: F401
+            import cv2  # noqa: F401
+        except Exception:
+            pass
+        try:
             import av  # noqa: F401
         except Exception:
             return False
@@ -261,6 +266,7 @@ class ScrcpyScreenStream:
                 self.logger.warning("scrcpy 帧流未就绪：%s", detail or "连接超时")
             self.stop()
             return False
+        self._ready_event.wait(timeout=min(0.6, max(0.2, wait_first_frame_s)))
         return True
 
     def _connect_video_socket(self, port: int, timeout_s: float = 2.5) -> socket.socket | None:

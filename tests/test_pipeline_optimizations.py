@@ -306,5 +306,46 @@ class ScrcpyStaticAndAdbTest(unittest.TestCase):
                 self.assertEqual(cmd[0], r"D:\custom\adb.exe")
 
 
+class FrameDiffGatingTest(unittest.TestCase):
+    def test_buying_skips_rpc_while_frame_static_and_wakes_on_change(self) -> None:
+        clock = _Clock(100.0)
+        static_frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        changed_frame = np.full((100, 100, 3), 255, dtype=np.uint8)
+        classify_calls = 0
+
+        class _GatedDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.frame_reads = 0
+
+                class _D:
+                    pass
+
+                self.device = _D()
+                self.device.latest_rgb_frame = self._get_frame
+
+            def _get_frame(self):
+                self.frame_reads += 1
+                # 1st read: before_rgb; 2nd & 3rd: static; 4th+: changed
+                return static_frame if self.frame_reads <= 3 else changed_frame
+
+        drv = _GatedDriver()
+        flow = Flow(drv, make_cfg(retry_timeout_s=3), _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        orig_classify = flow._classify_after_buy
+
+        def _counting_classify():
+            nonlocal classify_calls
+            classify_calls += 1
+            if classify_calls == 1:
+                drv.page = "session"
+            return orig_classify()
+
+        flow._classify_after_buy = _counting_classify  # type: ignore[method-assign]
+        next_state = flow._buying()
+        self.assertEqual(next_state, State.SELECT_SESSION)
+        self.assertEqual(classify_calls, 1)
+        self.assertGreaterEqual(drv.frame_reads, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

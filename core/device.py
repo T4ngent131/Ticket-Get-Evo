@@ -151,6 +151,7 @@ class Device:
             stream = ScrcpyScreenStream(self.serial, logger=logger)
             if stream.start(wait_first_frame_s=1.8):
                 self._screen_stream = stream
+                self.display_size()
                 return True
             stream.stop()
         except Exception:

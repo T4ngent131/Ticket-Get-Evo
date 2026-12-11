@@ -145,4 +145,51 @@ def is_sku_card_available(
     return False
 
 
-__all__ = ["frame_diff_ratio", "is_sku_card_available", "is_warm_action_button", "parse_bounds_tuple"]
+def match_template_roi(
+    frame: Any,
+    template: Any,
+    *,
+    roi: tuple[float, float, float, float] | None = None,
+    threshold: float = 0.82,
+    screen_size: tuple[int, int] | None = None,
+) -> tuple[int, int, float] | None:
+    """在指定归一化 ROI 区域内做模板匹配，命中返回 `(cx, cy, score)`，否则 None。"""
+    arr = _as_rgb_array(frame)
+    tmpl = _as_rgb_array(template)
+    if arr is None or tmpl is None or arr.ndim != 3 or tmpl.ndim != 3:
+        return None
+    fh, fw = arr.shape[:2]
+    th, tw = tmpl.shape[:2]
+    if th <= 0 or tw <= 0:
+        return None
+    x1, y1, x2, y2 = 0, 0, fw, fh
+    if roi is not None:
+        rx1, ry1, rx2, ry2 = roi
+        x1 = max(0, min(fw, int(round(fw * rx1))))
+        y1 = max(0, min(fh, int(round(fh * ry1))))
+        x2 = max(0, min(fw, int(round(fw * rx2))))
+        y2 = max(0, min(fh, int(round(fh * ry2))))
+    if (x2 - x1) < tw or (y2 - y1) < th:
+        return None
+    import cv2
+
+    region = arr[y1:y2, x1:x2, :3]
+    res = cv2.matchTemplate(region, tmpl[:, :, :3], cv2.TM_CCOEFF_NORMED)
+    _min_val, max_val, _min_loc, max_loc = cv2.minMaxLoc(res)
+    if float(max_val) < float(threshold):
+        return None
+    cx = x1 + int(max_loc[0]) + tw // 2
+    cy = y1 + int(max_loc[1]) + th // 2
+    if screen_size and screen_size[0] > 0 and screen_size[1] > 0 and (screen_size[0] != fw or screen_size[1] != fh):
+        cx = int(round(cx * screen_size[0] / fw))
+        cy = int(round(cy * screen_size[1] / fh))
+    return cx, cy, float(max_val)
+
+
+__all__ = [
+    "frame_diff_ratio",
+    "is_sku_card_available",
+    "is_warm_action_button",
+    "match_template_roi",
+    "parse_bounds_tuple",
+]

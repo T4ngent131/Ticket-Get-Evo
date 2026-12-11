@@ -39,6 +39,8 @@ def _exists_selectable(driver, text: str) -> bool:
 MAX_SESSION_RETRY = 5
 BUY_WAIT_S = 1.2
 MAX_VIEWER_SCROLL = 3
+FRAME_GATE_MAX_S = 0.22
+FRAME_GATE_DIFF = 0.015
 SUBMIT_SETTLE_S = 3.2
 RISK_LIMIT = 3
 
@@ -116,6 +118,7 @@ class Flow:
         self._risk_seen: set[str] = set()
         self.retry_interval_ms = effective_retry_ms(cfg)
         self._cached_buy_point: tuple[int, int] | None = None
+        self._last_confirm_frame: object | None = None
         self._point_cache: dict[str, tuple[int, int]] = self._load_point_cache()
 
     def _point_cache_path(self) -> Path:
@@ -175,6 +178,16 @@ class Flow:
                     self._save_point_cache()
             except Exception:
                 pass
+
+    def _capture_live_rgb(self):
+        device = getattr(self.driver, "device", None)
+        rgb_fn = getattr(device, "latest_rgb_frame", None)
+        if not callable(rgb_fn):
+            return None
+        try:
+            return rgb_fn()
+        except Exception:
+            return None
 
     # ------------------------------------------------------------ 基础
     def _retry_interval_s(self) -> float:
@@ -364,6 +377,7 @@ class Flow:
             did_click = False
             used_cached_point = False
             congestion_hit = False
+            before_rgb = self._capture_live_rgb()
             try:
                 if attempt == 1 and self._cached_buy_point is not None and callable(getattr(self.driver, "click_point", None)):
                     # 首轮已有预热坐标时直接抢点，省去 ~450ms 的 pre-click XML 抓取
@@ -440,8 +454,18 @@ class Flow:
             # 仅在真正点击成功时轮询跳页（最多 BUY_WAIT_S=1.2s）；未开售/未点中只做 1 次轻量检查避免空等
             next_state = None
             if did_click:
-                ready_at = self._now() + BUY_WAIT_S
+                wait_start = self._now()
+                ready_at = wait_start + BUY_WAIT_S
                 while next_state is None and self._now() < ready_at:
+                    if before_rgb is not None and (self._now() - wait_start) < FRAME_GATE_MAX_S:
+                        cur_rgb = self._capture_live_rgb()
+                        if cur_rgb is not None:
+                            from core.pixel_probe import frame_diff_ratio
+
+                            if frame_diff_ratio(before_rgb, cur_rgb) < FRAME_GATE_DIFF:
+                                self._sleep(0.015)
+                                continue
+                            before_rgb = None
                     next_state = self._classify_after_buy()
                     if next_state is not None:
                         break
@@ -737,6 +761,7 @@ class Flow:
                         f"数量 + 按钮点不动（第 {index + 1}/{quantity - 1} 次，{result.detail}），请人工把数量改成 {quantity}",
                     )
                 self._sleep(0.05)
+        self._last_confirm_frame = self._capture_live_rgb()
         result = self.driver.click_by_name("confirm_button", timeout_ms=600)
         if not result.ok:
             try:
@@ -769,7 +794,18 @@ class Flow:
         """等待确认订单页渲染出观演人区或提交按钮（避免刚点确定就误判找不到观演人）。"""
         started = self._now()
         deadline = started + timeout_s
+        before_rgb = self._last_confirm_frame
+        self._last_confirm_frame = None
         while True:
+            if before_rgb is not None and (self._now() - started) < FRAME_GATE_MAX_S:
+                cur_rgb = self._capture_live_rgb()
+                if cur_rgb is not None:
+                    from core.pixel_probe import frame_diff_ratio
+
+                    if frame_diff_ratio(before_rgb, cur_rgb) < FRAME_GATE_DIFF:
+                        self._sleep(0.015)
+                        continue
+                    before_rgb = None
             congestion_text = None
             with _driver_frame(self.driver):
                 if self.driver.has_marker("payment_page_markers"):
