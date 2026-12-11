@@ -300,7 +300,13 @@ class Device:
         return target
 
     def press_back(self) -> None:
-        """按一次返回键。"""
+        """按一次返回键（优先走 scrcpy 控制通道，失败回退 uiautomator2）。"""
+        if self._screen_stream is not None and self._screen_stream.is_control_ready():
+            try:
+                if self._screen_stream.press_back():
+                    return
+            except Exception:
+                pass
         try:
             self.raw.press("back")
         except Exception as exc:
@@ -320,6 +326,17 @@ class Device:
 
     def scroll_down(self, scale: float = 0.55) -> bool:
         """在当前页向上滑动手指以向下浏览列表内容，失败返回 False。"""
+        if self._screen_stream is not None and self._screen_stream.is_control_ready():
+            try:
+                disp = self.display_size()
+                if disp is not None:
+                    cx = disp[0] // 2
+                    y1 = int(disp[1] * 0.72)
+                    y2 = int(disp[1] * max(0.18, 0.72 - scale * 0.75))
+                    if self._screen_stream.swipe(cx, y1, cx, y2, screen_size=disp):
+                        return True
+            except Exception:
+                pass
         try:
             self.raw.swipe_ext("up", scale=scale)
             return True
@@ -372,7 +389,13 @@ class Device:
                     pass
 
     def click_point(self, x: int, y: int) -> bool:
-        """按屏幕像素坐标点击一次。"""
+        """按屏幕像素坐标点击一次（优先走 scrcpy 毫秒级控制通道，失败无感回退 u2）。"""
+        if self._screen_stream is not None and self._screen_stream.is_control_ready():
+            try:
+                if self._screen_stream.tap(int(x), int(y), screen_size=self.display_size()):
+                    return True
+            except Exception:
+                pass
         try:
             self.raw.click(int(x), int(y))
             return True

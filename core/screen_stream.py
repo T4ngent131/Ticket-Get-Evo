@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import logging
+import random
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -22,6 +24,59 @@ from core.paths import resource_root
 
 SCRCPY_SERVER_VERSION = "5.0.1"
 REMOTE_SERVER_PATH = "/data/local/tmp/scrcpy-server.jar"
+
+TYPE_INJECT_KEYCODE = 0
+TYPE_INJECT_TOUCH_EVENT = 2
+ACTION_DOWN = 0
+ACTION_UP = 1
+ACTION_MOVE = 2
+POINTER_ID_GENERIC_FINGER = 0xFFFFFFFFFFFFFFFE
+KEYCODE_BACK = 4
+
+
+def pack_inject_touch(
+    action: int,
+    x: int,
+    y: int,
+    screen_w: int,
+    screen_h: int,
+    *,
+    pointer_id: int = POINTER_ID_GENERIC_FINGER,
+    pressure: int | None = None,
+) -> bytes:
+    """构造 scrcpy 32 字节大端 INJECT_TOUCH_EVENT 控制报文。"""
+    p_val = (0x0000 if action == ACTION_UP else 0xFFFF) if pressure is None else (int(pressure) & 0xFFFF)
+    return struct.pack(
+        ">BBQiiHHHII",
+        TYPE_INJECT_TOUCH_EVENT,
+        int(action) & 0xFF,
+        int(pointer_id) & 0xFFFFFFFFFFFFFFFF,
+        int(x),
+        int(y),
+        max(1, int(screen_w)),
+        max(1, int(screen_h)),
+        p_val,
+        0,
+        0,
+    )
+
+
+def pack_inject_keycode(
+    action: int,
+    keycode: int,
+    *,
+    repeat: int = 0,
+    metastate: int = 0,
+) -> bytes:
+    """构造 scrcpy 14 字节大端 INJECT_KEYCODE 控制报文。"""
+    return struct.pack(
+        ">BBIII",
+        TYPE_INJECT_KEYCODE,
+        int(action) & 0xFF,
+        int(keycode),
+        int(repeat),
+        int(metastate),
+    )
 
 
 def find_scrcpy_server() -> Path | None:
@@ -60,21 +115,32 @@ class ScrcpyScreenStream:
         max_size: int = 0,
         max_fps: int = 30,
         bit_rate: int = 4_000_000,
+        enable_control: bool = True,
+        scid: int | None = None,
+        repeat_frame_us: int = 100_000,
     ) -> None:
         self.serial = serial
         self.logger = logger
         self.max_size = max_size
         self.max_fps = max_fps
         self.bit_rate = bit_rate
+        self.enable_control = bool(enable_control)
+        self.repeat_frame_us = int(repeat_frame_us)
+        self._scid = int(scid) if scid is not None else random.randint(0x01000000, 0x7FFFFFFF)
+        self._scid_hex = f"{self._scid:08x}"
+        self._abstract_socket = f"localabstract:scrcpy_{self._scid_hex}"
 
         self._lock = threading.Lock()
+        self._ctrl_lock = threading.Lock()
         self._latest_rgb: Any = None
         self._latest_at: float = 0.0
+        self._screen_size: tuple[int, int] | None = None
         self._stop_event = threading.Event()
         self._connected_event = threading.Event()
         self._ready_event = threading.Event()
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
+        self._ctrl_sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._port: int | None = None
         self._alive = False
@@ -98,13 +164,6 @@ class ScrcpyScreenStream:
         prefix = [adb, "-s", self.serial] if self.serial else [adb]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            # 清理可能残留的旧 scrcpy.Server，避免 localabstract:scrcpy 冲突
-            subprocess.run(
-                [*prefix, "shell", "pkill -f scrcpy.Server"],
-                capture_output=True,
-                timeout=3,
-                creationflags=flags,
-            )
             push = subprocess.run(
                 [*prefix, "push", str(server_path), REMOTE_SERVER_PATH],
                 capture_output=True,
@@ -116,7 +175,7 @@ class ScrcpyScreenStream:
 
             port = _free_port()
             fwd = subprocess.run(
-                [*prefix, "forward", f"tcp:{port}", "localabstract:scrcpy"],
+                [*prefix, "forward", f"tcp:{port}", self._abstract_socket],
                 capture_output=True,
                 timeout=5,
                 creationflags=flags,
@@ -125,12 +184,20 @@ class ScrcpyScreenStream:
                 return False
             self._port = port
 
+            ctrl_flag = "true" if self.enable_control else "false"
+            codec_opts = (
+                f" video_codec_options=repeat-previous-frame-after:long={self.repeat_frame_us}"
+                if self.repeat_frame_us > 0
+                else ""
+            )
             server_cmd = (
                 f"CLASSPATH={REMOTE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server "
                 f"{SCRCPY_SERVER_VERSION} "
-                f"tunnel_forward=true audio=false control=false raw_stream=true "
+                f"scid={self._scid_hex} tunnel_forward=true video=true audio=false control={ctrl_flag} "
+                f"raw_stream=false send_dummy_byte=true send_device_meta=false "
+                f"send_stream_meta=false send_frame_meta=false "
                 f"video_codec=h264 max_size={self.max_size} max_fps={self.max_fps} "
-                f"video_bit_rate={self.bit_rate} cleanup=false log_level=warn"
+                f"video_bit_rate={self.bit_rate}{codec_opts} cleanup=false log_level=warn"
             )
             self._proc = subprocess.Popen(
                 [*prefix, "shell", server_cmd],
@@ -169,26 +236,51 @@ class ScrcpyScreenStream:
             return False
         return True
 
-    def _connect_socket(self, port: int, timeout_s: float = 2.5) -> socket.socket | None:
+    def _connect_video_socket(self, port: int, timeout_s: float = 2.5) -> socket.socket | None:
         deadline = time.monotonic() + timeout_s
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(1.0)
             try:
                 sock.connect(("127.0.0.1", port))
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                dummy = sock.recv(1)
+                if len(dummy) == 1:
+                    return sock
+                sock.close()
+            except OSError:
+                sock.close()
+            time.sleep(0.05)
+        return None
+
+    def _connect_control_socket(self, port: int, timeout_s: float = 1.0) -> socket.socket | None:
+        deadline = time.monotonic() + timeout_s
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(1.0)
+            try:
+                sock.connect(("127.0.0.1", port))
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 return sock
             except OSError:
                 sock.close()
-                time.sleep(0.05)
+                time.sleep(0.03)
         return None
 
     def _decode_loop(self, port: int) -> None:
         import av
 
-        sock = self._connect_socket(port)
+        sock = self._connect_video_socket(port)
         if sock is None:
             return
         self._sock = sock
+        if self.enable_control:
+            ctrl = self._connect_control_socket(port)
+            if ctrl is not None:
+                with self._ctrl_lock:
+                    self._ctrl_sock = ctrl
+            elif self.logger is not None:
+                self.logger.debug("scrcpy 控制通道未连上，保持纯视频帧流模式")
         self._alive = True
         self._connected_event.set()
         try:
@@ -213,17 +305,106 @@ class ScrcpyScreenStream:
                     with self._lock:
                         self._latest_rgb = rgb
                         self._latest_at = time.monotonic()
+                        if self.max_size == 0:
+                            self._screen_size = (int(rgb.shape[1]), int(rgb.shape[0]))
                     self._ready_event.set()
         except Exception as exc:
             if self.logger is not None:
                 self.logger.debug("scrcpy 帧流结束：%s", exc)
         finally:
             self._alive = False
+            with self._ctrl_lock:
+                if self._ctrl_sock is not None:
+                    try:
+                        self._ctrl_sock.close()
+                    except OSError:
+                        pass
+                    self._ctrl_sock = None
             try:
                 sock.close()
             except OSError:
                 pass
             self._sock = None
+
+    def is_control_ready(self) -> bool:
+        with self._ctrl_lock:
+            return self._alive and not self._stop_event.is_set() and self._ctrl_sock is not None
+
+    def _send_control(self, payload: bytes) -> bool:
+        with self._ctrl_lock:
+            sock = self._ctrl_sock
+            if sock is None:
+                return False
+            try:
+                sock.sendall(payload)
+                return True
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self._ctrl_sock = None
+                return False
+
+    def _resolve_screen_size(self, screen_size: tuple[int, int] | None) -> tuple[int, int] | None:
+        if screen_size and screen_size[0] > 0 and screen_size[1] > 0:
+            return int(screen_size[0]), int(screen_size[1])
+        with self._lock:
+            return self._screen_size
+
+    def tap(
+        self,
+        x: int,
+        y: int,
+        *,
+        screen_size: tuple[int, int] | None = None,
+        hold_s: float = 0.015,
+    ) -> bool:
+        """通过 scrcpy 控制通道注入一次毫秒级点击。"""
+        size = self._resolve_screen_size(screen_size)
+        if size is None:
+            return False
+        sw, sh = size
+        if not self._send_control(pack_inject_touch(ACTION_DOWN, x, y, sw, sh)):
+            return False
+        if hold_s > 0:
+            time.sleep(hold_s)
+        return self._send_control(pack_inject_touch(ACTION_UP, x, y, sw, sh))
+
+    def swipe(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        screen_size: tuple[int, int] | None = None,
+        steps: int = 8,
+        duration_s: float = 0.12,
+    ) -> bool:
+        """通过 scrcpy 控制通道注入一次平滑滑动。"""
+        size = self._resolve_screen_size(screen_size)
+        if size is None:
+            return False
+        sw, sh = size
+        n_steps = max(1, int(steps))
+        if not self._send_control(pack_inject_touch(ACTION_DOWN, x1, y1, sw, sh)):
+            return False
+        step_sleep = max(0.0, float(duration_s)) / n_steps
+        for idx in range(1, n_steps + 1):
+            if step_sleep > 0:
+                time.sleep(step_sleep)
+            nx = int(round(x1 + (x2 - x1) * idx / n_steps))
+            ny = int(round(y1 + (y2 - y1) * idx / n_steps))
+            if not self._send_control(pack_inject_touch(ACTION_MOVE, nx, ny, sw, sh)):
+                return False
+        return self._send_control(pack_inject_touch(ACTION_UP, x2, y2, sw, sh))
+
+    def press_back(self) -> bool:
+        """通过 scrcpy 控制通道注入系统返回键。"""
+        if not self._send_control(pack_inject_keycode(ACTION_DOWN, KEYCODE_BACK)):
+            return False
+        return self._send_control(pack_inject_keycode(ACTION_UP, KEYCODE_BACK))
 
     def latest_rgb(self, max_age_s: float | None = 0.6, *, allow_static: bool = True):
         """返回最新 RGB numpy 数组（无数据时返回 None）。
@@ -250,6 +431,13 @@ class ScrcpyScreenStream:
     def stop(self) -> None:
         self._stop_event.set()
         self._alive = False
+        with self._ctrl_lock:
+            if self._ctrl_sock is not None:
+                try:
+                    self._ctrl_sock.close()
+                except OSError:
+                    pass
+                self._ctrl_sock = None
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -278,4 +466,13 @@ class ScrcpyScreenStream:
             self._port = None
 
 
-__all__ = ["ScrcpyScreenStream", "find_scrcpy_server"]
+__all__ = [
+    "ACTION_DOWN",
+    "ACTION_MOVE",
+    "ACTION_UP",
+    "KEYCODE_BACK",
+    "ScrcpyScreenStream",
+    "find_scrcpy_server",
+    "pack_inject_keycode",
+    "pack_inject_touch",
+]
