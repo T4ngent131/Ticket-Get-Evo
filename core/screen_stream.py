@@ -32,6 +32,33 @@ ACTION_UP = 1
 ACTION_MOVE = 2
 POINTER_ID_GENERIC_FINGER = 0xFFFFFFFFFFFFFFFE
 KEYCODE_BACK = 4
+PACKET_FLAG_CONFIG_MASK = (1 << 62) | (1 << 63)
+
+
+def _recv_exact(sock: socket.socket, size: int, stop_event: threading.Event) -> bytes | None:
+    """从阻塞/带超时的 TCP Socket 精确读取 size 字节；遇超时重试，遇 EOF/错误返回 None。"""
+    buf = bytearray()
+    while len(buf) < size and not stop_event.is_set():
+        try:
+            chunk = sock.recv(size - len(buf))
+        except socket.timeout:
+            continue
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf) if len(buf) == size else None
+
+
+def _frame_to_rgb(frame: Any):
+    """把 PyAV VideoFrame 转成 RGB24 ndarray（yuv420p 走 cv2 避开 Windows sws_scale 死锁）。"""
+    fmt = getattr(getattr(frame, "format", None), "name", "")
+    if fmt in ("yuv420p", "yuvj420p"):
+        import cv2
+
+        return cv2.cvtColor(frame.to_ndarray(), cv2.COLOR_YUV2RGB_I420)
+    return frame.to_ndarray(format="rgb24")
 
 
 def pack_inject_touch(
@@ -195,7 +222,7 @@ class ScrcpyScreenStream:
                 f"{SCRCPY_SERVER_VERSION} "
                 f"scid={self._scid_hex} tunnel_forward=true video=true audio=false control={ctrl_flag} "
                 f"raw_stream=false send_dummy_byte=true send_device_meta=false "
-                f"send_stream_meta=false send_frame_meta=false "
+                f"send_stream_meta=false send_frame_meta=true "
                 f"video_codec=h264 max_size={self.max_size} max_fps={self.max_fps} "
                 f"video_bit_rate={self.bit_rate}{codec_opts} cleanup=false log_level=warn"
             )
@@ -285,29 +312,36 @@ class ScrcpyScreenStream:
         self._connected_event.set()
         try:
             codec = av.CodecContext.create("h264", "r")
+            codec.thread_count = 1
+            cfg_buf = b""
             while not self._stop_event.is_set():
-                try:
-                    chunk = sock.recv(65536)
-                except socket.timeout:
+                hdr = _recv_exact(sock, 12, self._stop_event)
+                if not hdr:
+                    break
+                pts_flags, pkt_size = struct.unpack(">QI", hdr)
+                if pkt_size <= 0 or pkt_size > 16 * 1024 * 1024:
+                    break
+                payload = _recv_exact(sock, pkt_size, self._stop_event)
+                if not payload:
+                    break
+                if pts_flags & PACKET_FLAG_CONFIG_MASK:
+                    cfg_buf = payload
                     continue
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                for packet in codec.parse(chunk):
-                    try:
-                        frames = codec.decode(packet)
-                    except Exception:
-                        continue
-                    if not frames:
-                        continue
-                    rgb = frames[-1].to_ndarray(format="rgb24")
-                    with self._lock:
-                        self._latest_rgb = rgb
-                        self._latest_at = time.monotonic()
-                        if self.max_size == 0:
-                            self._screen_size = (int(rgb.shape[1]), int(rgb.shape[0]))
-                    self._ready_event.set()
+                pkt_bytes = (cfg_buf + payload) if cfg_buf else payload
+                cfg_buf = b""
+                try:
+                    frames = codec.decode(av.Packet(pkt_bytes))
+                except Exception:
+                    continue
+                if not frames:
+                    continue
+                rgb = _frame_to_rgb(frames[-1])
+                with self._lock:
+                    self._latest_rgb = rgb
+                    self._latest_at = time.monotonic()
+                    if self.max_size == 0:
+                        self._screen_size = (int(rgb.shape[1]), int(rgb.shape[0]))
+                self._ready_event.set()
         except Exception as exc:
             if self.logger is not None:
                 self.logger.debug("scrcpy 帧流结束：%s", exc)
@@ -447,8 +481,12 @@ class ScrcpyScreenStream:
         if self._proc is not None:
             try:
                 self._proc.terminate()
+                self._proc.wait(timeout=0.5)
             except Exception:
-                pass
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
             self._proc = None
         if self._port is not None:
             try:

@@ -18,6 +18,8 @@ from core.screen_stream import (
     TYPE_INJECT_KEYCODE,
     TYPE_INJECT_TOUCH_EVENT,
     ScrcpyScreenStream,
+    _frame_to_rgb,
+    _recv_exact,
     pack_inject_keycode,
     pack_inject_touch,
 )
@@ -84,7 +86,7 @@ class ScrcpyScidAndStartTest(unittest.TestCase):
             "send_dummy_byte=true",
             "send_device_meta=false",
             "send_stream_meta=false",
-            "send_frame_meta=false",
+            "send_frame_meta=true",
             "repeat-previous-frame-after:long=100000",
         ):
             self.assertIn(expected, server_cmd)
@@ -192,6 +194,29 @@ class DeviceScrcpyControlFallbackTest(unittest.TestCase):
         dev._d.click.assert_called_once_with(300, 400)
         dev._d.press.assert_called_once_with("back")
         dev._d.swipe_ext.assert_called_once_with("up", scale=0.55)
+
+
+class ScrcpyFrameHelpersTest(unittest.TestCase):
+    def test_recv_exact_retries_timeout_and_handles_eof(self) -> None:
+        stop = threading.Event()
+        sock = MagicMock()
+        sock.recv.side_effect = [socket.timeout(), b"ab", b"cd"]
+        self.assertEqual(_recv_exact(sock, 4, stop), b"abcd")
+
+        sock_eof = MagicMock()
+        sock_eof.recv.side_effect = [b"ab", b""]
+        self.assertIsNone(_recv_exact(sock_eof, 4, stop))
+
+    def test_frame_to_rgb_uses_cv2_for_yuv420p(self) -> None:
+        import numpy as np
+
+        frame = MagicMock()
+        frame.format.name = "yuv420p"
+        # I420 layout for 4x4 image has height 4 * 3 // 2 = 6, width 4
+        frame.to_ndarray.return_value = np.zeros((6, 4), dtype=np.uint8)
+        rgb = _frame_to_rgb(frame)
+        self.assertEqual(rgb.shape, (4, 4, 3))
+        frame.to_ndarray.assert_called_once_with()
 
 
 if __name__ == "__main__":
