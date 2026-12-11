@@ -284,7 +284,11 @@ class Flow:
                 pass
 
         threading.Thread(target=_stream_worker, name="ticketbot-stream-warmup", daemon=True).start()
-        threading.Thread(target=_ocr_worker, name="ticketbot-ocr-warmup", daemon=True).start()
+        has_indices = bool(getattr(self.cfg.target, "session_indices", None)) and bool(
+            getattr(self.cfg.target, "price_indices", None)
+        )
+        if not has_indices:
+            threading.Thread(target=_ocr_worker, name="ticketbot-ocr-warmup", daemon=True).start()
 
     def ensure_ready(self) -> None:
         """确认停在目标演出详情页；不在则尝试兜底点进一次，仍失败抛 PrecheckError。"""
@@ -983,7 +987,11 @@ class Flow:
         deadline = self._now() + SUBMIT_SETTLE_S
         while True:
             with _driver_frame(self.driver):
-                if self.driver.has_marker("payment_page_markers"):
+                try:
+                    is_payment = self.driver.has_marker("payment_page_markers", check_app_current=True)
+                except TypeError:
+                    is_payment = self.driver.has_marker("payment_page_markers")
+                if is_payment:
                     self._record(State.SUBMIT, start, True, "payment_page")
                     return State.SUCCESS
                 if self.driver.has_marker("slider_markers"):
@@ -1007,7 +1015,14 @@ class Flow:
                 break
             self._sleep(0.06)
 
-        self.logger.warning("提交后未检测到付款页标记，交给人工确认")
+        cur_info = {}
+        get_cur = getattr(self.driver, "_get_app_current", None)
+        if callable(get_cur):
+            try:
+                cur_info = get_cur() or {}
+            except Exception:
+                cur_info = {}
+        self.logger.warning("提交后未检测到付款页标记，交给人工确认（current=%s）", cur_info)
         self._record(State.SUBMIT, start, True, "submitted_unknown")
         self._takeover("viewer_confirm", "已点提交但未识别到付款页，请人工确认订单状态")
         return State.SUCCESS  # pragma: no cover

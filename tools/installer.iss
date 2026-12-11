@@ -2,7 +2,7 @@
 ; 由 tools/build_exe.py --installer 自动调用
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.5"
+  #define MyAppVersion "1.1.6"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\TicketBot"

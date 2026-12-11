@@ -198,10 +198,15 @@ class Driver:
 
     def _dump_hierarchy_fast(self) -> str | None:
         try:
-            return self.d.dump_hierarchy(compressed=True)
+            return self.d.dump_hierarchy(compressed=True, root_in_active=True, max_depth=30)
         except TypeError:
             try:
-                return self.d.dump_hierarchy()
+                return self.d.dump_hierarchy(compressed=True)
+            except TypeError:
+                try:
+                    return self.d.dump_hierarchy()
+                except Exception:
+                    return None
             except Exception:
                 return None
         except Exception:
@@ -565,20 +570,20 @@ class Driver:
             self._frame_app_current = cur
         return cur
 
-    def has_marker(self, name: str) -> bool:
+    def has_marker(self, name: str, *, check_app_current: bool = False) -> bool:
         """当前页是否出现某个标记集合里的任一文字（付款页同步识别支付宝/微信/收银台包名与 Activity）。"""
-        if name == "payment_page_markers":
-            cur = self._get_app_current()
-            pkg = str(cur.get("package") or "")
-            act = str(cur.get("activity") or "").lower()
-            if pkg in PAYMENT_PACKAGES or any(kw in act for kw in PAYMENT_ACTIVITY_KEYWORDS):
-                return True
         if self.page_contains_any(self.marker_texts(name)) is not None:
             return True
         if name == "payment_page_markers":
             snap = self._get_frame_snapshot()
             if snap is not None and (snap.packages & PAYMENT_PACKAGES):
                 return True
+            if check_app_current or snap is None or not (snap.packages - {"com.android.systemui"}):
+                cur = self._get_app_current()
+                pkg = str(cur.get("package") or "")
+                act = str(cur.get("activity") or "").lower()
+                if pkg in PAYMENT_PACKAGES or any(kw in act for kw in PAYMENT_ACTIVITY_KEYWORDS):
+                    return True
         return False
 
     def detect_markers(self, names: list[str]) -> str | None:

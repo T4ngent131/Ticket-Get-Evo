@@ -350,35 +350,61 @@ class FrameDiffGatingTest(unittest.TestCase):
 class PaymentDetectionAndFrameReuseTest(unittest.TestCase):
     def test_payment_marker_detects_alipay_and_cashier_even_with_systemui_snapshot(self) -> None:
         sysui_xml = '<hierarchy><node package="com.android.systemui" text="21:02" bounds="[0,0][100,50]"/></hierarchy>'
+        damai_xml = '<hierarchy><node package="cn.damai" text="提交订单" bounds="[0,0][100,50]"/></hierarchy>'
 
         class _Raw:
-            def __init__(self, pkg: str, act: str) -> None:
+            def __init__(self, pkg: str, act: str, xml: str) -> None:
                 self.pkg = pkg
                 self.act = act
+                self.xml = xml
+                self.app_current_calls = 0
 
-            def dump_hierarchy(self, compressed: bool = True) -> str:
-                return sysui_xml
+            def dump_hierarchy(self, compressed: bool = True, **_kwargs) -> str:
+                return self.xml
 
             def app_current(self) -> dict[str, str]:
+                self.app_current_calls += 1
                 return {"package": self.pkg, "activity": self.act}
 
         class _Dev:
-            def __init__(self, pkg: str, act: str) -> None:
-                self.raw = _Raw(pkg, act)
+            def __init__(self, pkg: str, act: str, xml: str) -> None:
+                self.raw = _Raw(pkg, act, xml)
 
         selectors = Selectors("damai", Path("damai.yaml"), {"payment_page_markers": Selector("payment_page_markers", texts=("立即支付",))})
 
-        drv_alipay = Driver(_Dev("com.eg.android.AlipayGphone", ".AlipayLogin"), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
-        with drv_alipay.frame():
-            self.assertTrue(drv_alipay.has_marker("payment_page_markers"))
-
-        drv_msp = Driver(_Dev("cn.damai", "com.alipay.android.msp.ui.views.MspContainerActivity"), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
-        with drv_msp.frame():
-            self.assertTrue(drv_msp.has_marker("payment_page_markers"))
-
-        drv_order = Driver(_Dev("cn.damai", ".trade.order.DmOrderConfirmActivity"), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
+        # Normal Damai screen: check_app_current=False should NOT pay app_current() RPC cost
+        drv_order = Driver(_Dev("cn.damai", ".trade.order.DmOrderConfirmActivity", damai_xml), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
         with drv_order.frame():
             self.assertFalse(drv_order.has_marker("payment_page_markers"))
+        self.assertEqual(drv_order.device.raw.app_current_calls, 0)
+
+        # FLAG_SECURE Alipay screen (only systemui in XML): auto-triggers app_current()
+        drv_alipay = Driver(_Dev("com.eg.android.AlipayGphone", ".AlipayLogin", sysui_xml), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
+        with drv_alipay.frame():
+            self.assertTrue(drv_alipay.has_marker("payment_page_markers"))
+        self.assertEqual(drv_alipay.device.raw.app_current_calls, 1)
+
+        # In-app MspContainerActivity during SUBMIT: check_app_current=True detects it
+        drv_msp = Driver(_Dev("cn.damai", "com.alipay.android.msp.ui.views.MspContainerActivity", damai_xml), selectors, logging.getLogger("test.pay"), enable_ocr_fallback=False)
+        with drv_msp.frame():
+            self.assertTrue(drv_msp.has_marker("payment_page_markers", check_app_current=True))
+        self.assertEqual(drv_msp.device.raw.app_current_calls, 1)
+
+    def test_dump_hierarchy_fast_prefers_root_in_active_and_falls_back(self) -> None:
+        calls: list[dict] = []
+
+        class _RawFull:
+            def dump_hierarchy(self, **kwargs) -> str:
+                calls.append(kwargs)
+                return "<hierarchy/>"
+
+        class _Dev:
+            def __init__(self, raw) -> None:
+                self.raw = raw
+
+        drv1 = Driver(_Dev(_RawFull()), Selectors("damai", Path("damai.yaml"), {}), logging.getLogger("test.dump"))
+        self.assertEqual(drv1._dump_hierarchy_fast(), "<hierarchy/>")
+        self.assertEqual(calls[0], {"compressed": True, "root_in_active": True, "max_depth": 30})
 
     def test_frame_reuse_fresh_s_avoids_duplicate_dump_until_invalidated(self) -> None:
         xml = '<hierarchy><node text="立即提交" bounds="[100,2000][900,2140]" enabled="true"/></hierarchy>'
