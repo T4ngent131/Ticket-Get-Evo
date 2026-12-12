@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,9 +29,13 @@ from tests.test_gui import HAS_TK
 
 
 class _FakeResponse:
-    def __init__(self, data: bytes, headers: dict[str, str] | None = None) -> None:
+    def __init__(self, data: bytes, headers: dict[str, str] | None = None, url: str = "") -> None:
         self._buf = io.BytesIO(data)
         self.headers = headers or {"Content-Length": str(len(data))}
+        self._url = url
+
+    def geturl(self) -> str:
+        return self._url
 
     def read(self, n: int = -1) -> bytes:
         return self._buf.read(n)
@@ -142,6 +147,60 @@ class UpdaterCoreTest(unittest.TestCase):
         digest = "a" * 64
         self.assertEqual(parse_sha256_text(f"{digest}  TicketBot-Setup-0.3.0.exe", "TicketBot-Setup-0.3.0.exe"), digest)
         self.assertEqual(apply_mirror("https://a.com/x", "https://m.com"), "https://m.com/https://a.com/x")
+
+    def test_check_github_release_rate_limit_403_falls_back_to_web(self) -> None:
+        def fake_opener(url, timeout=8.0, headers=None):
+            if "api.github.com" in url:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+            if url.endswith("/releases/latest"):
+                html = '<div class="markdown-body"><h3>更新</h3><ul><li>修复403</li></ul></div>'
+                return _FakeResponse(
+                    html.encode("utf-8"),
+                    url="https://github.com/owner/repo/releases/tag/v1.2.0",
+                )
+            if "/releases/expanded_assets/v1.2.0" in url:
+                html = (
+                    '<a href="/Owner/Repo/releases/download/v1.2.0/TicketBot-Setup-1.2.0.exe">exe</a>'
+                    '<a href="/Owner/Repo/releases/download/v1.2.0/TicketBot-Setup-1.2.0.exe.sha256">sha</a>'
+                )
+                return _FakeResponse(html.encode("utf-8"), url=url)
+            raise AssertionError(f"unexpected url: {url}")
+
+        res = check_github_release(
+            "owner/repo",
+            current_version="1.1.7",
+            mirror_prefix="https://gh-proxy.com",
+            opener=fake_opener,
+        )
+        self.assertEqual(res.status, "update_available")
+        self.assertIsNotNone(res.release)
+        self.assertEqual(res.release.version, "1.2.0")
+        self.assertIn("修复403", res.release.notes)
+        self.assertTrue(res.release.download_url.startswith("https://gh-proxy.com/https://github.com/"))
+        self.assertTrue(res.release.sha256_url.startswith("https://gh-proxy.com/https://github.com/"))
+
+    def test_check_github_release_rate_limit_403_both_fail_reports_rate_limit(self) -> None:
+        def fake_opener(url, timeout=8.0, headers=None):
+            if "api.github.com" in url:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+            raise OSError("timeout")
+
+        res = check_github_release("owner/repo", current_version="1.1.7", opener=fake_opener)
+        self.assertEqual(res.status, "error")
+        self.assertIn("限流", res.message)
+        self.assertIn("403", res.message)
+
+    def test_check_github_release_404_does_not_fallback(self) -> None:
+        calls: list[str] = []
+
+        def fake_opener(url, timeout=8.0, headers=None):
+            calls.append(url)
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+        res = check_github_release("owner/repo", current_version="1.1.7", opener=fake_opener)
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.message, "GitHub API 返回 HTTP 404")
+        self.assertEqual(len(calls), 1)
 
 
 @unittest.skipUnless(HAS_TK, "当前环境没有可用的 Tk 显示")

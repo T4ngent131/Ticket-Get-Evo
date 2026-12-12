@@ -13,8 +13,10 @@ import subprocess
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
@@ -147,6 +149,128 @@ def _pick_installer_asset(assets: list[dict[str, Any]]) -> tuple[dict[str, Any] 
     return chosen, sha_url
 
 
+class _MarkdownBodyExtractor(HTMLParser):
+    """提取 GitHub Release 页面中 markdown-body 区域的纯文本更新说明。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if tag_l == "div":
+            if self._depth > 0:
+                self._depth += 1
+            else:
+                cls = dict(attrs).get("class") or ""
+                if "markdown-body" in cls.split():
+                    self._depth = 1
+            return
+        if self._depth == 0:
+            return
+        if tag_l == "li":
+            self._parts.append("- ")
+        elif tag_l == "br":
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._depth == 0:
+            return
+        tag_l = tag.lower()
+        if tag_l == "div":
+            self._depth -= 1
+            if self._depth == 0:
+                self._parts.append("\n")
+            return
+        if tag_l in ("p", "li", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._depth > 0 and data:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        raw = "".join(self._parts)
+        return re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+
+def _extract_notes_from_html(page_html: str) -> str:
+    parser = _MarkdownBodyExtractor()
+    parser.feed(page_html)
+    parser.close()
+    return parser.text()
+
+
+def _extract_assets_from_html(cleaned_repo: str, tag: str, page_html: str) -> list[dict[str, Any]]:
+    quoted_tag = urllib.parse.quote(tag, safe="")
+    tag_pattern = re.escape(tag) if quoted_tag == tag else f"(?:{re.escape(tag)}|{re.escape(quoted_tag)})"
+    pattern = re.compile(
+        rf"/{re.escape(cleaned_repo)}/releases/download/{tag_pattern}/[^\"'\s<>?#]+",
+        re.IGNORECASE,
+    )
+    seen: set[str] = set()
+    assets: list[dict[str, Any]] = []
+    for path in pattern.findall(page_html):
+        if path in seen:
+            continue
+        seen.add(path)
+        name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+        assets.append({
+            "name": name,
+            "browser_download_url": f"https://github.com{path}",
+            "size": 0,
+        })
+    return assets
+
+
+def _check_github_release_web(
+    cleaned_repo: str,
+    *,
+    current_version: str,
+    timeout: float,
+    open_fn,
+) -> dict[str, Any]:
+    """当 GitHub API 触发 403/429 限流时，改走网页端 releases/latest + expanded_assets。"""
+    headers = {
+        "User-Agent": f"TicketBot/{current_version}",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    latest_url = f"https://github.com/{cleaned_repo}/releases/latest"
+    with open_fn(latest_url, timeout=timeout, headers=headers) as resp:
+        final_url = resp.geturl() if hasattr(resp, "geturl") else latest_url
+        page_html = resp.read().decode("utf-8", errors="replace")
+
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url or "")
+    if not m:
+        m = re.search(r"/releases/tag/([^\"'\s<>/?#]+)", page_html)
+    if not m:
+        raise UpdateError("未能从 GitHub 发布页解析最新版本号")
+    tag = urllib.parse.unquote(m.group(1)).strip()
+    if not tag:
+        raise UpdateError("未能从 GitHub 发布页解析最新版本号")
+
+    notes = _extract_notes_from_html(page_html)
+    assets: list[dict[str, Any]] = []
+    expanded_url = f"https://github.com/{cleaned_repo}/releases/expanded_assets/{urllib.parse.quote(tag, safe='')}"
+    try:
+        with open_fn(expanded_url, timeout=timeout, headers=headers) as resp2:
+            expanded_html = resp2.read().decode("utf-8", errors="replace")
+        assets = _extract_assets_from_html(cleaned_repo, tag, expanded_html)
+    except Exception:
+        assets = []
+    if not assets:
+        assets = _extract_assets_from_html(cleaned_repo, tag, page_html)
+
+    return {
+        "tag_name": tag,
+        "name": tag,
+        "body": notes,
+        "html_url": f"https://github.com/{cleaned_repo}/releases/tag/{tag}",
+        "assets": assets,
+    }
+
+
 def check_github_release(
     repo: str,
     *,
@@ -173,7 +297,22 @@ def check_github_release(
         with open_fn(api_url, timeout=timeout, headers=headers) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        return UpdateCheckResult(status="error", current_version=current_version, message=f"GitHub API 返回 HTTP {exc.code}")
+        if exc.code in (403, 429):
+            try:
+                payload = _check_github_release_web(
+                    cleaned_repo,
+                    current_version=current_version,
+                    timeout=timeout,
+                    open_fn=open_fn,
+                )
+            except Exception as fallback_exc:
+                return UpdateCheckResult(
+                    status="error",
+                    current_version=current_version,
+                    message=f"GitHub API 限流（HTTP {exc.code}），网页降级检查也失败：{fallback_exc}",
+                )
+        else:
+            return UpdateCheckResult(status="error", current_version=current_version, message=f"GitHub API 返回 HTTP {exc.code}")
     except Exception as exc:
         return UpdateCheckResult(status="error", current_version=current_version, message=f"检查更新失败：{exc}")
 
