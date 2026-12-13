@@ -255,6 +255,143 @@ class DriverSnapshotAndViewerTest(unittest.TestCase):
         self.assertEqual(drv.scrolled, 1)
         self.assertEqual(drv.clicks, ["李四"])
 
+    def test_wait_viewer_page_waits_for_viewer_after_header_only_frame(self) -> None:
+        clock = _Clock(100.0)
+
+        class _HeaderThenViewerDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(quantity=1, viewer_count=0)
+                self.page = "order"
+                self.polls = 0
+                self.scrolled = 0
+                self.checked = False
+
+            def has_marker(self, name: str, **_kwargs) -> bool:
+                if name == "viewer_section_markers":
+                    return True
+                return super().has_marker(name)
+
+            def selected_viewer_count(self) -> int | None:
+                self.polls += 1
+                if self.polls == 1:
+                    return None
+                return 1 if self.checked else 0
+
+            def _texts(self) -> set[str]:
+                if self.polls <= 1:
+                    return {"选择观演人", "提交订单"}
+                return {"选择观演人", "提交订单", "张三"}
+
+            def scroll_down(self, scale: float = 0.55) -> bool:
+                self.scrolled += 1
+                return True
+
+            def click_text(self, text: str, timeout_ms: int = 500):
+                res = super().click_text(text, timeout_ms=timeout_ms)
+                if res.ok and text == "张三":
+                    self.checked = True
+                return res
+
+        drv = _HeaderThenViewerDriver()
+        cfg = make_cfg(quantity=1, viewers=["张三"])
+        log_records: list[str] = []
+        logger = _logger()
+        handler = logging.Handler()
+        handler.emit = lambda record: log_records.append(record.getMessage())  # type: ignore[method-assign]
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+
+        flow = Flow(drv, cfg, logger, sleep_fn=clock.sleep, now_fn=clock.now)
+        next_state = flow._select_viewer()
+        self.assertEqual(next_state, State.SUBMIT)
+        self.assertEqual(drv.scrolled, 0)
+        self.assertEqual(drv.clicks, ["张三"])
+        self.assertTrue(any("观演人耗时拆分：" in msg for msg in log_records))
+
+    def test_wait_viewer_page_exits_after_grace_when_only_header_visible(self) -> None:
+        clock = _Clock(100.0)
+
+        class _HeaderOnlyDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(quantity=1, viewer_count=0)
+                self.page = "order"
+
+            def has_marker(self, name: str, **_kwargs) -> bool:
+                if name == "viewer_section_markers":
+                    return True
+                return super().has_marker(name)
+
+            def selected_viewer_count(self) -> int | None:
+                return None
+
+            def _texts(self) -> set[str]:
+                return {"选择观演人", "提交订单"}
+
+        drv = _HeaderOnlyDriver()
+        cfg = make_cfg(quantity=1, viewers=["张三"])
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        stats: dict[str, object] = {}
+        res = flow._wait_viewer_page(timeout_s=2.5, stats=stats)
+        self.assertIsNone(res)
+        self.assertEqual(stats.get("reason"), "section_grace")
+        self.assertLess(clock.now() - 100.0, 0.6)
+
+    def test_wait_viewer_page_counts_empty_frames_without_rpc_storm(self) -> None:
+        clock = _Clock(100.0)
+        order_xml = (
+            "<hierarchy>"
+            '<node package="cn.damai" text="选择观演人" bounds="[40,300][300,360]" enabled="true"/>'
+            '<node package="cn.damai" text="张三" bounds="[120,600][300,660]" enabled="true"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/checkbox" checked="false" bounds="[900,600][980,660]" enabled="true"/>'
+            "</hierarchy>"
+        )
+
+        class _Raw:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.app_current_calls = 0
+
+            def dump_hierarchy(self, **_kwargs) -> str:
+                self.calls += 1
+                return "" if self.calls == 1 else order_xml
+
+            def app_current(self) -> dict[str, str]:
+                self.app_current_calls += 1
+                return {"package": "cn.damai", "activity": ".OrderActivity"}
+
+            def __call__(self, **_kwargs):
+                raise AssertionError("should not fall back to RPC on empty frame")
+
+        class _Dev:
+            def __init__(self) -> None:
+                self.raw = _Raw()
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {
+                "payment_page_markers": Selector("payment_page_markers", texts=("立即支付",)),
+                "slider_markers": Selector("slider_markers", texts=("滑块",)),
+                "congestion_markers": Selector("congestion_markers", texts=("前方拥堵",)),
+                "risk_markers": Selector("risk_markers", texts=("下单人数过多",)),
+                "viewer_section_markers": Selector("viewer_section_markers", texts=("选择观演人",)),
+                "viewer_checkbox": Selector("viewer_checkbox", resource_id="cn.damai:id/checkbox"),
+                "confirm_button": Selector("confirm_button", texts=("确定",)),
+            },
+        )
+        dev = _Dev()
+        drv = Driver(dev, selectors, logging.getLogger("test.empty_wait"), enable_ocr_fallback=False)
+        drv._sleep = clock.sleep
+        drv._monotonic = clock.now
+        cfg = make_cfg(quantity=1, viewers=["张三"])
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        stats: dict[str, object] = {}
+        res = flow._wait_viewer_page(timeout_s=1.0, stats=stats)
+        self.assertIsNone(res)
+        self.assertEqual(stats.get("snap_none"), 1)
+        self.assertEqual(stats.get("rounds"), 2)
+        self.assertEqual(dev.raw.app_current_calls, 0)
+
 
 class ScrcpyStaticAndAdbTest(unittest.TestCase):
     def test_scrcpy_static_frame_kept_when_alive(self) -> None:

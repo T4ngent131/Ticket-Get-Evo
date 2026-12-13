@@ -24,16 +24,25 @@ from core.flow_hooks import BaseFlowHooks, build_hooks
 from core.takeover import beep as default_beep
 from core.takeover import detect_takeover, wait_human as default_wait_human
 
-def _driver_frame(driver, *, reuse_fresh_s: float = 0.0):
+def _driver_frame(driver, *, reuse_fresh_s: float = 0.0, allow_rpc_fallback: bool = True):
     """兼容真实 Driver.frame() 与测试 FakeDriver。"""
     frame_fn = getattr(driver, "frame", None)
     if not callable(frame_fn):
         return nullcontext()
+    kwargs: dict[str, object] = {}
     if reuse_fresh_s > 0:
+        kwargs["reuse_fresh_s"] = reuse_fresh_s
+    if not allow_rpc_fallback:
+        kwargs["allow_rpc_fallback"] = False
+    if kwargs:
         try:
-            return frame_fn(reuse_fresh_s=reuse_fresh_s)
+            return frame_fn(**kwargs)
         except TypeError:
-            pass
+            if reuse_fresh_s > 0:
+                try:
+                    return frame_fn(reuse_fresh_s=reuse_fresh_s)
+                except TypeError:
+                    pass
     return frame_fn()
 
 
@@ -48,6 +57,7 @@ BUY_WAIT_S = 1.2
 MAX_VIEWER_SCROLL = 3
 FRAME_GATE_MAX_S = 0.22
 FRAME_GATE_DIFF = 0.015
+VIEWER_SECTION_GRACE_S = 0.35
 SUBMIT_SETTLE_S = 3.2
 RISK_LIMIT = 3
 
@@ -509,7 +519,7 @@ class Flow:
 
     def _classify_after_buy(self) -> State | None:
         """点击购票后判断进入了哪一页。"""
-        with _driver_frame(self.driver):
+        with _driver_frame(self.driver, allow_rpc_fallback=False):
             if self.driver.has_marker("payment_page_markers"):
                 return State.SUCCESS
             if self.driver.has_marker("slider_markers"):
@@ -803,105 +813,200 @@ class Flow:
         return State.SELECT_VIEWER
 
     # ------------------------------------------------------------ 观演人
-    def _wait_viewer_page(self, timeout_s: float = 2.5) -> str | None:
+    def _wait_viewer_page(
+        self,
+        timeout_s: float = 2.5,
+        stats: dict[str, object] | None = None,
+    ) -> str | None:
         """等待确认订单页渲染出观演人区或提交按钮（避免刚点确定就误判找不到观演人）。"""
         started = self._now()
         deadline = started + timeout_s
         before_rgb = self._last_confirm_frame
         self._last_confirm_frame = None
-        while True:
-            if before_rgb is not None and (self._now() - started) < FRAME_GATE_MAX_S:
-                cur_rgb = self._capture_live_rgb()
-                if cur_rgb is not None:
-                    from core.pixel_probe import frame_diff_ratio
+        rounds = 0
+        gate_loops = 0
+        snap_none = 0
+        section_seen_at: float | None = None
+        exit_reason = "timeout"
+        try:
+            while True:
+                if before_rgb is not None and (self._now() - started) < FRAME_GATE_MAX_S:
+                    cur_rgb = self._capture_live_rgb()
+                    if cur_rgb is not None:
+                        from core.pixel_probe import frame_diff_ratio
 
-                    if frame_diff_ratio(before_rgb, cur_rgb) < FRAME_GATE_DIFF:
-                        self._sleep(0.015)
-                        continue
-                    before_rgb = None
-            congestion_text = None
-            with _driver_frame(self.driver):
-                if self.driver.has_marker("payment_page_markers"):
-                    return "payment"
-                if self.driver.has_marker("slider_markers"):
-                    return "slider"
-                congestion_text = self.driver.marker_hit("congestion_markers")
-                if not congestion_text:
-                    if (
-                        self.driver.marker_hit("risk_markers")
-                        or self.driver.has_marker("viewer_section_markers")
-                        or self.driver.selected_viewer_count() is not None
-                        or any(self.driver.exists_text(n) for n in self.cfg.viewers if n)
-                    ):
-                        return None
-                    # 若超过 0.6s 仍停在选票页（confirm_button 还在），说明点确定未跳转，清缓存并快速退出避免白等 2.5s
-                    if (self._now() - started) >= 0.6 and self.driver.exists_by_name("confirm_button"):
-                        for s in self.cfg.target.sessions:
-                            self._forget_point("session", s)
-                        for p in self.cfg.target.prices:
-                            self._forget_point("price", p)
-                        return "stuck_sku"
-            if congestion_text:
-                self._handle_congestion()
-                started = self._now()
-                deadline = max(deadline, started + 1.5)
-                continue
-            if self._now() >= deadline:
-                return None
-            self._sleep(0.04)
+                        if frame_diff_ratio(before_rgb, cur_rgb) < FRAME_GATE_DIFF:
+                            gate_loops += 1
+                            self._sleep(0.015)
+                            continue
+                        before_rgb = None
+                rounds += 1
+                congestion_text = None
+                empty_frame = False
+                with _driver_frame(self.driver, allow_rpc_fallback=False):
+                    if self.driver.has_marker("payment_page_markers"):
+                        exit_reason = "payment"
+                        return "payment"
+                    if getattr(self.driver, "last_frame_empty", False):
+                        snap_none += 1
+                        empty_frame = True
+                    else:
+                        if self.driver.has_marker("slider_markers"):
+                            exit_reason = "slider"
+                            return "slider"
+                        congestion_text = self.driver.marker_hit("congestion_markers")
+                        if not congestion_text:
+                            if self.driver.marker_hit("risk_markers"):
+                                exit_reason = "risk"
+                                return None
+                            if self.driver.selected_viewer_count() is not None:
+                                exit_reason = "checkbox"
+                                return None
+                            if any(self.driver.exists_text(n) for n in self.cfg.viewers if n):
+                                exit_reason = "viewer_name"
+                                return None
+                            if self.driver.has_marker("viewer_section_markers"):
+                                now_s = self._now()
+                                if section_seen_at is None:
+                                    section_seen_at = now_s
+                                elif (now_s - section_seen_at) >= VIEWER_SECTION_GRACE_S:
+                                    exit_reason = "section_grace"
+                                    return None
+                            # 若超过 0.6s 仍停在选票页（confirm_button 还在），说明点确定未跳转，清缓存并快速退出避免白等 2.5s
+                            if (
+                                section_seen_at is None
+                                and (self._now() - started) >= 0.6
+                                and self.driver.exists_by_name("confirm_button")
+                            ):
+                                for s in self.cfg.target.sessions:
+                                    self._forget_point("session", s)
+                                for p in self.cfg.target.prices:
+                                    self._forget_point("price", p)
+                                exit_reason = "stuck_sku"
+                                return "stuck_sku"
+                if not empty_frame and congestion_text:
+                    self._handle_congestion()
+                    section_seen_at = None
+                    started = self._now()
+                    deadline = max(deadline, started + 1.5)
+                    continue
+                if self._now() >= deadline:
+                    return None
+                self._sleep(0.04)
+        finally:
+            if stats is not None:
+                stats.update(
+                    {
+                        "rounds": rounds,
+                        "gate_loops": gate_loops,
+                        "snap_none": snap_none,
+                        "reason": exit_reason,
+                    }
+                )
 
     def _select_viewer(self) -> State:
         start = time.perf_counter()
         self._enter(State.SELECT_VIEWER)
         quantity = self.cfg.target.quantity
-        early = self._wait_viewer_page()
+        wait_stats: dict[str, object] = {}
+        t_wait = time.perf_counter()
+        early = self._wait_viewer_page(stats=wait_stats)
+        wait_ms = int((time.perf_counter() - t_wait) * 1000)
+
+        def _log_viewer_timing(
+            *,
+            click_ms: int = 0,
+            scroll_ms: int = 0,
+            scroll_count: int = 0,
+            verify_ms: int = 0,
+            note: str = "",
+        ) -> None:
+            suffix = f" {note}" if note else ""
+            self.logger.info(
+                "观演人耗时拆分：wait=%dms(rounds=%d,gate=%d,empty=%d,by=%s) click=%dms scroll=%dms(%d次) verify=%dms%s",
+                wait_ms,
+                int(wait_stats.get("rounds", 0) or 0),
+                int(wait_stats.get("gate_loops", 0) or 0),
+                int(wait_stats.get("snap_none", 0) or 0),
+                str(wait_stats.get("reason", "unknown")),
+                click_ms,
+                scroll_ms,
+                scroll_count,
+                verify_ms,
+                suffix,
+            )
+
         if early == "payment":
+            _log_viewer_timing(note="early=payment")
             self._record(State.SELECT_VIEWER, start, True, "payment")
             return State.SUCCESS
         if early == "slider":
+            _log_viewer_timing(note="early=slider")
             self._takeover("slider", "确认后出现验证")
         if early == "stuck_sku":
+            _log_viewer_timing(note="early=stuck_sku")
             self._record(State.SELECT_VIEWER, start, False, "stuck_sku")
             self._takeover("viewer_confirm", "点击确定后仍停留在选票页（可能该票档已售罄/缺货），请人工确认")
 
         # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选；合并单帧减少 RPC
         seen: set[str] = set()
+        t_click = time.perf_counter()
         with _driver_frame(self.driver, reuse_fresh_s=0.35):
             count = self.driver.selected_viewer_count()
             if count == quantity:
+                click_ms = int((time.perf_counter() - t_click) * 1000)
+                _log_viewer_timing(click_ms=click_ms, note="preselected")
                 self._record(State.SELECT_VIEWER, start, True, f"viewers={count} (preselected)")
                 return State.SUBMIT
             self._click_visible_viewers(list(self.cfg.viewers), seen)
+        click_ms = int((time.perf_counter() - t_click) * 1000)
+
         missing = [n for n in self.cfg.viewers if n and n not in seen]
+        scroll_ms = 0
+        scroll_count = 0
         if missing and callable(getattr(self.driver, "scroll_down", None)):
+            t_scroll = time.perf_counter()
             try:
-                prev_texts = tuple(self.driver.current_texts())
+                with _driver_frame(self.driver, reuse_fresh_s=0.35):
+                    prev_texts = tuple(self.driver.current_texts())
             except Exception:
                 prev_texts = ()
             for _ in range(MAX_VIEWER_SCROLL):
                 if not missing or not self.driver.scroll_down():
                     break
+                scroll_count += 1
                 self._sleep(0.15)
                 self._click_visible_viewers(missing, seen)
                 missing = [n for n in self.cfg.viewers if n and n not in seen]
                 if not missing:
                     break
                 try:
-                    cur_texts = tuple(self.driver.current_texts())
+                    with _driver_frame(self.driver, reuse_fresh_s=0.35):
+                        cur_texts = tuple(self.driver.current_texts())
                 except Exception:
                     cur_texts = ()
                 if cur_texts and cur_texts == prev_texts:
                     self.logger.info("观演人列表已滑到底部，停止继续下滑")
                     break
                 prev_texts = cur_texts
+            scroll_ms = int((time.perf_counter() - t_scroll) * 1000)
         for name in missing:
             self.logger.warning("观演人「%s」不在当前页面", name)
+        t_verify = time.perf_counter()
         self._sleep(0.02)
 
         with _driver_frame(self.driver):
             count = self.driver.selected_viewer_count()
         if count is None:
             if self.hooks.viewer_count_missing() == "continue":
+                verify_ms = int((time.perf_counter() - t_verify) * 1000)
+                _log_viewer_timing(
+                    click_ms=click_ms,
+                    scroll_ms=scroll_ms,
+                    scroll_count=scroll_count,
+                    verify_ms=verify_ms,
+                    note="count_unknown_allowed",
+                )
                 self.logger.warning("该平台读不到已勾选人数，按 profile 约定仅告警继续（quantity=%d）", quantity)
                 self._record(State.SELECT_VIEWER, start, True, "count_unknown_allowed")
                 return State.SUBMIT
@@ -909,6 +1014,14 @@ class Flow:
             self._reclick_viewers()
             count = self.driver.selected_viewer_count()
             if count is None:
+                verify_ms = int((time.perf_counter() - t_verify) * 1000)
+                _log_viewer_timing(
+                    click_ms=click_ms,
+                    scroll_ms=scroll_ms,
+                    scroll_count=scroll_count,
+                    verify_ms=verify_ms,
+                    note="count_unreadable",
+                )
                 self._record(State.SELECT_VIEWER, start, False, "count_unreadable")
                 self._takeover("viewer_confirm", "读不到已勾选观演人数量，请人工核对后再提交")
 
@@ -916,10 +1029,24 @@ class Flow:
             self.logger.warning("已勾选观演人 %d 人，期望 %d 人，重勾一次", count, quantity)
             self._reclick_viewers()
             count = self.driver.selected_viewer_count()
+        verify_ms = int((time.perf_counter() - t_verify) * 1000)
         if count != quantity:
+            _log_viewer_timing(
+                click_ms=click_ms,
+                scroll_ms=scroll_ms,
+                scroll_count=scroll_count,
+                verify_ms=verify_ms,
+                note=f"mismatch={count}/{quantity}",
+            )
             self._record(State.SELECT_VIEWER, start, False, f"count={count} expected={quantity}")
             self._takeover("viewer_confirm", f"观演人勾选数量 {count} 与购票数量 {quantity} 不一致")
 
+        _log_viewer_timing(
+            click_ms=click_ms,
+            scroll_ms=scroll_ms,
+            scroll_count=scroll_count,
+            verify_ms=verify_ms,
+        )
         self._record(State.SELECT_VIEWER, start, True, f"viewers={count}")
         return State.SUBMIT
 

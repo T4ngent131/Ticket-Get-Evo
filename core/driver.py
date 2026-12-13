@@ -152,6 +152,8 @@ class Driver:
         self._frame_depth = 0
         self._frame_snapshot: PageSnapshot | None = None
         self._frame_tried = False
+        self._frame_allow_rpc_fallback = True
+        self.last_frame_empty = False
         self._last_snapshot: PageSnapshot | None = None
         self._frame_app_current: dict[str, Any] | None = None
         self._frame_app_current_tried = False
@@ -162,12 +164,14 @@ class Driver:
 
     # ------------------------------------------------------------ 单帧快照
     @contextmanager
-    def frame(self, *, reuse_fresh_s: float = 0.0) -> Iterator[None]:
+    def frame(self, *, reuse_fresh_s: float = 0.0, allow_rpc_fallback: bool = True) -> Iterator[None]:
         """在同一轮检测内缓存一次 dump_hierarchy()，把 20+ 次 RPC 压成 1 次。"""
         self._frame_depth += 1
         if self._frame_depth == 1:
             self._frame_app_current = None
             self._frame_app_current_tried = False
+            self._frame_allow_rpc_fallback = allow_rpc_fallback
+            self.last_frame_empty = False
             if (
                 reuse_fresh_s > 0
                 and self._last_snapshot is not None
@@ -185,6 +189,7 @@ class Driver:
             if self._frame_depth == 0:
                 self._frame_snapshot = None
                 self._frame_tried = False
+                self._frame_allow_rpc_fallback = True
                 self._frame_app_current = None
                 self._frame_app_current_tried = False
 
@@ -212,6 +217,10 @@ class Driver:
         except Exception:
             return None
 
+    def _suppress_rpc_fallback(self) -> bool:
+        """在严格快照帧内（allow_rpc_fallback=False）若本次抓树为空，禁止退化成逐条远程 RPC。"""
+        return self._frame_depth > 0 and self._frame_tried and not self._frame_allow_rpc_fallback
+
     def _get_frame_snapshot(self) -> PageSnapshot | None:
         if self._frame_depth <= 0:
             return None
@@ -222,6 +231,7 @@ class Driver:
                 self._frame_snapshot = _parse_hierarchy(xml, self._monotonic())
                 if self._frame_snapshot is not None:
                     self._last_snapshot = self._frame_snapshot
+            self.last_frame_empty = self._frame_snapshot is None
         return self._frame_snapshot
 
     # ------------------------------------------------------------ 底层工具
@@ -491,6 +501,8 @@ class Driver:
     def exists_by_name(self, name: str) -> bool:
         """无等待判断逻辑控件是否存在。"""
         snap = self._get_frame_snapshot()
+        if snap is None and self._suppress_rpc_fallback():
+            return False
         if snap is not None:
             selector = self.selectors.get(name)
             if selector.resource_id and selector.resource_id in snap.resource_ids:
@@ -516,6 +528,8 @@ class Driver:
         if not text:
             return False
         snap = self._get_frame_snapshot()
+        if snap is None and self._suppress_rpc_fallback():
+            return False
         if snap is not None:
             pool = snap.enabled_texts if require_enabled else snap.texts
             return text in pool
@@ -527,6 +541,8 @@ class Driver:
     def page_contains_any(self, keywords: list[str]) -> str | None:
         """当前页是否含任一关键词，命中返回该关键词，否则 None。"""
         snap = self._get_frame_snapshot()
+        if snap is None and self._suppress_rpc_fallback():
+            return None
         if snap is not None:
             for keyword in keywords:
                 if keyword and keyword in snap.texts:
@@ -578,7 +594,11 @@ class Driver:
             snap = self._get_frame_snapshot()
             if snap is not None and (snap.packages & PAYMENT_PACKAGES):
                 return True
-            if check_app_current or snap is None or not (snap.packages - {"com.android.systemui"}):
+            if (
+                check_app_current
+                or (snap is None and not self._suppress_rpc_fallback())
+                or (snap is not None and not (snap.packages - {"com.android.systemui"}))
+            ):
                 cur = self._get_app_current()
                 pkg = str(cur.get("package") or "")
                 act = str(cur.get("activity") or "").lower()
@@ -609,6 +629,8 @@ class Driver:
             scope_id = self.selectors.get("viewer_checkbox").resource_id
 
         snap = self._get_frame_snapshot()
+        if snap is None and self._suppress_rpc_fallback():
+            return None
         if snap is not None:
             checked = 0
             checked_any = False

@@ -442,6 +442,26 @@ class SnapshotFrameTest(unittest.TestCase):
         self.assertEqual(dumps["count"], 1)
         self.assertGreaterEqual(len(raw.queries), 1)
 
+    def test_strict_frame_suppresses_rpc_fallback_and_marks_empty(self) -> None:
+        driver, dumps, raw = self._driver_with_xml("<hierarchy></hierarchy>")
+        app_current_calls = {"count": 0}
+
+        def app_current() -> dict[str, str]:
+            app_current_calls["count"] += 1
+            return {"package": "cn.damai", "activity": ".MainActivity"}
+
+        raw.app_current = app_current  # type: ignore[attr-defined]
+        with driver.frame(allow_rpc_fallback=False):
+            self.assertFalse(driver.has_marker("payment_page_markers"))
+            self.assertFalse(driver.exists_by_name("buy_button"))
+            self.assertFalse(driver.exists_text("立即购票"))
+            self.assertIsNone(driver.page_contains_any(["立即购票", "下单人数过多"]))
+            self.assertIsNone(driver.selected_viewer_count())
+        self.assertTrue(driver.last_frame_empty)
+        self.assertEqual(dumps["count"], 1)
+        self.assertEqual(raw.queries, [])
+        self.assertEqual(app_current_calls["count"], 0)
+
 
 class DeviceSerialPickTest(unittest.TestCase):
     """默认序列号选择：兼容模拟器双入口，多真机时明确报错。"""
