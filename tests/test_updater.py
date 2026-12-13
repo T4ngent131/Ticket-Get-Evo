@@ -225,6 +225,130 @@ class UpdateDialogTest(unittest.TestCase):
                 dlg.destroy()
         root.destroy()
 
+    def test_dialog_markdown_rendering_and_drawer_toggle(self) -> None:
+        import tkinter as tk
+        from core.updater import ReleaseInfo, UpdateCheckResult, UpdateManager
+        from gui.update_dialog import UpdateDialog
+
+        root = tk.Tk()
+        root.withdraw()
+        rel = ReleaseInfo(
+            version="9.9.9",
+            tag_name="v9.9.9",
+            notes="### 更新内容\n- **核心优化**：修复 `rpc` 风暴\n  - 子项说明",
+            asset_name="TicketBot-Setup-9.9.9.exe",
+            download_url="https://example.com/setup.exe",
+            size_bytes=120 * 1024 * 1024,
+            html_url="https://github.com/owner/repo/releases/tag/v9.9.9",
+        )
+        mgr = UpdateManager(current_version="1.2.0")
+        dlg = UpdateDialog(root, manager=mgr, initial_result=UpdateCheckResult("update_available", "1.2.0", rel, "发现新版本 v9.9.9"))
+        root.update()
+        rendered = dlg._notes.get("1.0", "end")
+        self.assertIn("更新内容", rendered)
+        self.assertIn("• 核心优化", rendered)
+        self.assertIn("◦ 子项说明", rendered)
+        self.assertNotIn("###", rendered)
+        self.assertNotIn("**", rendered)
+        self.assertNotIn("`", rendered)
+        self.assertFalse(dlg._drawer_open)
+        dlg.toggle_drawer(True)
+        self.assertTrue(dlg._drawer_open)
+        dlg.destroy()
+        root.destroy()
+
+    def test_banner_visibility_and_dismissal(self) -> None:
+        import tkinter as tk
+        from core.updater import ReleaseInfo, UpdateSnapshot
+        from gui.update_dialog import UpdateBanner
+
+        root = tk.Tk()
+        root.withdraw()
+        banner = UpdateBanner(
+            root,
+            on_open=lambda: None,
+            on_download=lambda: None,
+            on_cancel=lambda: None,
+            on_restart=lambda: None,
+            on_dismiss=lambda: None,
+        )
+        rel = ReleaseInfo("9.9.9", "v9.9.9", "notes", "a.exe", "https://x/a.exe", size_bytes=1024 * 1024)
+        self.assertTrue(banner.render_snapshot(UpdateSnapshot(phase="update_available", release=rel)))
+        self.assertFalse(banner.render_snapshot(UpdateSnapshot(phase="update_available", release=rel, banner_dismissed=True)))
+        self.assertTrue(banner.render_snapshot(UpdateSnapshot(phase="downloading", release=rel, downloaded_bytes=512, total_bytes=1024, speed_bps=2048.0, eta_s=12.0)))
+        self.assertTrue(banner.render_snapshot(UpdateSnapshot(phase="ready", release=rel)))
+        banner.destroy()
+        root.destroy()
+
+
+class UpdaterManagerAndFormatTest(unittest.TestCase):
+    def test_formatters_and_skipped_version(self) -> None:
+        from core.updater import UpdateSettings, format_bytes, format_eta, format_speed, is_version_skipped
+
+        self.assertEqual(format_bytes(512), "512 B")
+        self.assertEqual(format_bytes(2048), "2 KB")
+        self.assertEqual(format_bytes(115 * 1024 * 1024), "115.0 MB")
+        self.assertEqual(format_speed(0), "")
+        self.assertEqual(format_speed(2.5 * 1024 * 1024), "2.5 MB/s")
+        self.assertEqual(format_eta(0.4), "即将完成")
+        self.assertEqual(format_eta(45), "剩余约 45 秒")
+        self.assertEqual(format_eta(125), "剩余约 2 分 5 秒")
+        self.assertTrue(is_version_skipped("1.2.0", UpdateSettings(skipped_version="v1.2.0")))
+        self.assertFalse(is_version_skipped("1.2.1", UpdateSettings(skipped_version="v1.2.0")))
+
+    def test_download_installer_emits_stages_in_order(self) -> None:
+        from core.updater import ReleaseInfo, download_installer
+
+        stages: list[str] = []
+        payload = b"installer-bytes"
+        digest = hashlib.sha256(payload).hexdigest()
+        rel = ReleaseInfo("1.2.1", "v1.2.1", "notes", "TicketBot-Setup-1.2.1.exe", "https://x/s.exe", "https://x/s.sha256")
+
+        def opener(url, timeout=20.0, headers=None):
+            if url.endswith(".sha256"):
+                return _FakeResponse(f"{digest}  TicketBot-Setup-1.2.1.exe\n".encode("utf-8"))
+            return _FakeResponse(payload, headers={"Content-Length": str(len(payload))})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = download_installer(rel, Path(tmp), on_stage=stages.append, opener=opener)
+            self.assertTrue(out.is_file())
+        self.assertEqual(stages, ["downloading", "verifying", "ready"])
+
+    def test_update_manager_skip_and_background_download(self) -> None:
+        import time
+        from core.updater import ReleaseInfo, UpdateCheckResult, UpdateManager, UpdateSettings
+
+        rel = ReleaseInfo("2.0.0", "v2.0.0", "notes", "TicketBot-Setup-2.0.0.exe", "https://x/s.exe", size_bytes=10)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "update.json"
+            with patch.dict(os.environ, {"TICKETBOT_UPDATE_SETTINGS": str(cfg_file)}):
+                def fake_download(release, dest_dir, on_progress=None, on_stage=None, stop_event=None):
+                    if on_stage:
+                        on_stage("downloading")
+                    if on_progress:
+                        on_progress(10, 10)
+                    if on_stage:
+                        on_stage("verifying")
+                    p = dest_dir / release.asset_name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"ok")
+                    if on_stage:
+                        on_stage("ready")
+                    return p
+
+                mgr = UpdateManager(current_version="1.2.0", download_fn=fake_download)
+                mgr.apply_check_result(UpdateCheckResult("update_available", "1.2.0", rel, "发现新版本 v2.0.0"))
+                self.assertTrue(mgr.snapshot().should_show_banner)
+                mgr.skip_version("2.0.0")
+                self.assertFalse(mgr.snapshot().should_show_banner)
+                self.assertTrue(mgr.start_download(rel, dest_dir=Path(tmp) / "dl"))
+                for _ in range(50):
+                    if mgr.snapshot().phase == "ready":
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(mgr.snapshot().phase, "ready")
+                self.assertIsNotNone(mgr.snapshot().installer_path)
+
 
 if __name__ == "__main__":
     unittest.main()

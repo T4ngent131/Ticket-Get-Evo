@@ -11,7 +11,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +38,7 @@ class UpdateSettings:
     github_repo: str = DEFAULT_GITHUB_REPO
     mirror_prefix: str = DEFAULT_MIRROR_PREFIX
     auto_check: bool = True
+    skipped_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,7 @@ def load_update_settings() -> UpdateSettings:
             github_repo=str(raw.get("github_repo", DEFAULT_GITHUB_REPO) or "").strip(),
             mirror_prefix=str(raw.get("mirror_prefix", DEFAULT_MIRROR_PREFIX) or "").strip(),
             auto_check=bool(raw.get("auto_check", True)),
+            skipped_version=str(raw.get("skipped_version", "") or "").strip(),
         )
     except Exception:
         return UpdateSettings()
@@ -117,6 +121,47 @@ def is_newer(remote: str, current: str = APP_VERSION) -> bool:
     r_pad = r + (0,) * (length - len(r))
     c_pad = c + (0,) * (length - len(c))
     return r_pad > c_pad
+
+
+def is_version_skipped(version: str, settings: UpdateSettings) -> bool:
+    if not version or not settings.skipped_version:
+        return False
+    return parse_version(version) == parse_version(settings.skipped_version)
+
+
+def format_bytes(size: int) -> str:
+    val = max(0, int(size))
+    if val < 1024:
+        return f"{val} B"
+    if val < 1024 ** 2:
+        return f"{val / 1024:.0f} KB"
+    if val < 1024 ** 3:
+        return f"{val / (1024 ** 2):.1f} MB"
+    return f"{val / (1024 ** 3):.2f} GB"
+
+
+def format_speed(bytes_per_sec: float) -> str:
+    if bytes_per_sec <= 0:
+        return ""
+    if bytes_per_sec < 1024:
+        return f"{bytes_per_sec:.0f} B/s"
+    if bytes_per_sec < 1024 ** 2:
+        return f"{bytes_per_sec / 1024:.0f} KB/s"
+    return f"{bytes_per_sec / (1024 ** 2):.1f} MB/s"
+
+
+def format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return ""
+    if seconds < 1:
+        return "即将完成"
+    total_s = int(round(seconds))
+    if total_s < 60:
+        return f"剩余约 {total_s} 秒"
+    mins, secs = divmod(total_s, 60)
+    if secs == 0:
+        return f"剩余约 {mins} 分钟"
+    return f"剩余约 {mins} 分 {secs} 秒"
 
 
 def apply_mirror(url: str, mirror_prefix: str) -> str:
@@ -383,6 +428,7 @@ def download_installer(
     dest_dir: Path,
     *,
     on_progress: Callable[[int, int], None] | None = None,
+    on_stage: Callable[[str], None] | None = None,
     stop_event: threading.Event | None = None,
     timeout: float = 20.0,
     opener=None,
@@ -394,6 +440,8 @@ def download_installer(
     open_fn = opener or _default_open
     headers = {"User-Agent": f"TicketBot/{APP_VERSION}"}
 
+    if on_stage is not None:
+        on_stage("downloading")
     downloaded = 0
     try:
         with open_fn(release.download_url, timeout=timeout, headers=headers) as resp:
@@ -416,6 +464,8 @@ def download_installer(
         part.unlink(missing_ok=True)
         raise UpdateError(f"下载安装包失败：{exc}") from exc
 
+    if on_stage is not None:
+        on_stage("verifying")
     if release.sha256_url:
         try:
             with open_fn(release.sha256_url, timeout=10.0, headers=headers) as resp:
@@ -433,6 +483,8 @@ def download_installer(
     if target.exists():
         target.unlink()
     part.replace(target)
+    if on_stage is not None:
+        on_stage("ready")
     return target
 
 
@@ -444,3 +496,349 @@ def launch_installer(installer_path: Path) -> None:
         [str(installer_path), "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
         close_fds=True,
     )
+
+
+@dataclass(frozen=True)
+class UpdateSnapshot:
+    """更新管理器对外暴露的不可变状态快照。"""
+
+    phase: str = "idle"
+    current_version: str = APP_VERSION
+    release: ReleaseInfo | None = None
+    check_result: UpdateCheckResult | None = None
+    message: str = ""
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    speed_bps: float = 0.0
+    eta_s: float | None = None
+    installer_path: Path | None = None
+    banner_dismissed: bool = False
+    skipped_version: str = ""
+
+    @property
+    def progress_ratio(self) -> float:
+        if self.phase in ("verifying", "ready"):
+            return 1.0
+        if self.total_bytes > 0:
+            return max(0.0, min(1.0, self.downloaded_bytes / self.total_bytes))
+        return 0.0
+
+    @property
+    def should_show_banner(self) -> bool:
+        if self.phase in ("downloading", "verifying", "ready"):
+            return True
+        if self.banner_dismissed:
+            return False
+        if self.phase == "update_available" and self.release is not None:
+            return not is_version_skipped(self.release.version, UpdateSettings(skipped_version=self.skipped_version))
+        return False
+
+
+class UpdateManager:
+    """线程安全的软件更新状态机：统一驱动顶部横幅、后台下载与更新弹窗。"""
+
+    def __init__(
+        self,
+        *,
+        current_version: str = APP_VERSION,
+        check_fn=None,
+        download_fn=None,
+        settings_loader=None,
+        settings_saver=None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._current_version = current_version
+        self._check_fn = check_fn or check_github_release
+        self._download_fn = download_fn or download_installer
+        self._settings_loader = settings_loader or load_update_settings
+        self._settings_saver = settings_saver or save_update_settings
+        self._clock = clock
+        self._stop_event = threading.Event()
+        self._listeners: list[Callable[[UpdateSnapshot], None]] = []
+        settings = self._settings_loader()
+        self._snapshot = UpdateSnapshot(
+            phase="idle",
+            current_version=current_version,
+            skipped_version=settings.skipped_version,
+        )
+
+    def snapshot(self) -> UpdateSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def subscribe(self, cb: Callable[[UpdateSnapshot], None]) -> None:
+        with self._lock:
+            if cb not in self._listeners:
+                self._listeners.append(cb)
+
+    def unsubscribe(self, cb: Callable[[UpdateSnapshot], None]) -> None:
+        with self._lock:
+            if cb in self._listeners:
+                self._listeners.remove(cb)
+
+    def _emit(self, snap: UpdateSnapshot) -> UpdateSnapshot:
+        with self._lock:
+            self._snapshot = snap
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(snap)
+            except Exception:
+                pass
+        return snap
+
+    def apply_check_result(self, result: UpdateCheckResult) -> UpdateSnapshot:
+        settings = self._settings_loader()
+        with self._lock:
+            cur = self._snapshot
+            prev_ver = cur.release.version if cur.release is not None else ""
+            new_ver = result.release.version if result.release is not None else ""
+            dismissed = False if (new_ver and new_ver != prev_ver) else cur.banner_dismissed
+            snap = UpdateSnapshot(
+                phase=result.status,
+                current_version=result.current_version or self._current_version,
+                release=result.release,
+                check_result=result,
+                message=result.message,
+                banner_dismissed=dismissed,
+                skipped_version=settings.skipped_version,
+            )
+        return self._emit(snap)
+
+    def check_async(self, settings: UpdateSettings | None = None, *, silent: bool = False) -> None:
+        with self._lock:
+            if self._snapshot.phase in ("checking", "downloading", "verifying"):
+                return
+            cfg = settings or self._settings_loader()
+            if not silent:
+                self._emit(
+                    UpdateSnapshot(
+                        phase="checking",
+                        current_version=self._current_version,
+                        release=self._snapshot.release,
+                        check_result=self._snapshot.check_result,
+                        message="正在检查最新版本…",
+                        banner_dismissed=self._snapshot.banner_dismissed,
+                        skipped_version=cfg.skipped_version,
+                    )
+                )
+
+        def _worker() -> None:
+            res = self._check_fn(
+                cfg.github_repo,
+                current_version=self._current_version,
+                mirror_prefix=cfg.mirror_prefix,
+            )
+            self.apply_check_result(res)
+
+        threading.Thread(target=_worker, name="update-check", daemon=True).start()
+
+    def start_download(self, release: ReleaseInfo | None = None, *, dest_dir: Path | None = None) -> bool:
+        with self._lock:
+            cur = self._snapshot
+            if cur.phase in ("checking", "downloading", "verifying"):
+                return False
+            target_release = release or cur.release
+            if target_release is None:
+                return False
+            self._stop_event.clear()
+            dest = dest_dir or (Path(tempfile.gettempdir()) / "ticketbot_updates")
+            self._emit(
+                UpdateSnapshot(
+                    phase="downloading",
+                    current_version=self._current_version,
+                    release=target_release,
+                    check_result=cur.check_result,
+                    message=f"正在下载 v{target_release.version}…",
+                    downloaded_bytes=0,
+                    total_bytes=target_release.size_bytes,
+                    speed_bps=0.0,
+                    eta_s=None,
+                    installer_path=None,
+                    banner_dismissed=False,
+                    skipped_version=cur.skipped_version,
+                )
+            )
+
+        def _worker() -> None:
+            last_emit_at = self._clock()
+            last_sample_at = last_emit_at
+            last_sample_bytes = 0
+            ema_speed = 0.0
+
+            def _on_progress(downloaded: int, total: int) -> None:
+                nonlocal last_emit_at, last_sample_at, last_sample_bytes, ema_speed
+                now = self._clock()
+                dt_sample = now - last_sample_at
+                if dt_sample >= 0.2 and downloaded > last_sample_bytes:
+                    inst_speed = (downloaded - last_sample_bytes) / dt_sample
+                    ema_speed = inst_speed if ema_speed <= 0 else (0.35 * inst_speed + 0.65 * ema_speed)
+                    last_sample_at = now
+                    last_sample_bytes = downloaded
+                eta: float | None = None
+                if total > 0 and ema_speed > 0 and downloaded < total:
+                    eta = (total - downloaded) / ema_speed
+                if (now - last_emit_at) >= 0.1 or (total > 0 and downloaded >= total):
+                    last_emit_at = now
+                    with self._lock:
+                        cur_snap = self._snapshot
+                        if cur_snap.phase != "downloading":
+                            return
+                        snap = UpdateSnapshot(
+                            phase="downloading",
+                            current_version=cur_snap.current_version,
+                            release=target_release,
+                            check_result=cur_snap.check_result,
+                            message=f"正在下载 v{target_release.version}…",
+                            downloaded_bytes=downloaded,
+                            total_bytes=total,
+                            speed_bps=ema_speed,
+                            eta_s=eta,
+                            banner_dismissed=False,
+                            skipped_version=cur_snap.skipped_version,
+                        )
+                    self._emit(snap)
+
+            def _on_stage(stage: str) -> None:
+                if stage != "verifying":
+                    return
+                with self._lock:
+                    cur_snap = self._snapshot
+                    snap = UpdateSnapshot(
+                        phase="verifying",
+                        current_version=cur_snap.current_version,
+                        release=target_release,
+                        check_result=cur_snap.check_result,
+                        message="正在校验安装包完整性 (SHA256)…",
+                        downloaded_bytes=cur_snap.total_bytes or cur_snap.downloaded_bytes,
+                        total_bytes=cur_snap.total_bytes or cur_snap.downloaded_bytes,
+                        speed_bps=0.0,
+                        eta_s=None,
+                        banner_dismissed=False,
+                        skipped_version=cur_snap.skipped_version,
+                    )
+                self._emit(snap)
+
+            try:
+                kwargs: dict[str, Any] = {
+                    "on_progress": _on_progress,
+                    "on_stage": _on_stage,
+                    "stop_event": self._stop_event,
+                }
+                try:
+                    exe_path = self._download_fn(target_release, dest, **kwargs)
+                except TypeError:
+                    kwargs.pop("on_stage", None)
+                    exe_path = self._download_fn(target_release, dest, **kwargs)
+                with self._lock:
+                    cur_snap = self._snapshot
+                    final_bytes = cur_snap.total_bytes or cur_snap.downloaded_bytes
+                    snap = UpdateSnapshot(
+                        phase="ready",
+                        current_version=cur_snap.current_version,
+                        release=target_release,
+                        check_result=cur_snap.check_result,
+                        message=f"v{target_release.version} 已下载并校验完成，可随时重启安装",
+                        downloaded_bytes=final_bytes,
+                        total_bytes=final_bytes,
+                        speed_bps=0.0,
+                        eta_s=None,
+                        installer_path=exe_path,
+                        banner_dismissed=False,
+                        skipped_version=cur_snap.skipped_version,
+                    )
+                self._emit(snap)
+            except UpdateError as exc:
+                msg = str(exc)
+                with self._lock:
+                    cur_snap = self._snapshot
+                    if "已取消下载" in msg:
+                        snap = UpdateSnapshot(
+                            phase="update_available",
+                            current_version=cur_snap.current_version,
+                            release=target_release,
+                            check_result=cur_snap.check_result,
+                            message="已取消下载",
+                            banner_dismissed=False,
+                            skipped_version=cur_snap.skipped_version,
+                        )
+                    else:
+                        snap = UpdateSnapshot(
+                            phase="error",
+                            current_version=cur_snap.current_version,
+                            release=target_release,
+                            check_result=cur_snap.check_result,
+                            message=msg,
+                            banner_dismissed=False,
+                            skipped_version=cur_snap.skipped_version,
+                        )
+                self._emit(snap)
+
+        threading.Thread(target=_worker, name="update-download", daemon=True).start()
+        return True
+
+    def cancel_download(self) -> None:
+        self._stop_event.set()
+
+    def skip_version(self, version: str | None = None) -> UpdateSettings:
+        cur_settings = self._settings_loader()
+        with self._lock:
+            target = version or (self._snapshot.release.version if self._snapshot.release is not None else "")
+        updated = UpdateSettings(
+            github_repo=cur_settings.github_repo,
+            mirror_prefix=cur_settings.mirror_prefix,
+            auto_check=cur_settings.auto_check,
+            skipped_version=target.strip(),
+        )
+        self._settings_saver(updated)
+        with self._lock:
+            cur = self._snapshot
+            snap = UpdateSnapshot(
+                phase=cur.phase,
+                current_version=cur.current_version,
+                release=cur.release,
+                check_result=cur.check_result,
+                message=f"已跳过 v{target}，后续有更高版本时再提醒" if target else cur.message,
+                downloaded_bytes=cur.downloaded_bytes,
+                total_bytes=cur.total_bytes,
+                speed_bps=cur.speed_bps,
+                eta_s=cur.eta_s,
+                installer_path=cur.installer_path,
+                banner_dismissed=True,
+                skipped_version=updated.skipped_version,
+            )
+        self._emit(snap)
+        return updated
+
+    def dismiss_banner(self) -> None:
+        with self._lock:
+            cur = self._snapshot
+            if cur.banner_dismissed:
+                return
+            snap = UpdateSnapshot(
+                phase=cur.phase,
+                current_version=cur.current_version,
+                release=cur.release,
+                check_result=cur.check_result,
+                message=cur.message,
+                downloaded_bytes=cur.downloaded_bytes,
+                total_bytes=cur.total_bytes,
+                speed_bps=cur.speed_bps,
+                eta_s=cur.eta_s,
+                installer_path=cur.installer_path,
+                banner_dismissed=True,
+                skipped_version=cur.skipped_version,
+            )
+        self._emit(snap)
+
+    def save_settings(self, github_repo: str, mirror_prefix: str, auto_check: bool) -> UpdateSettings:
+        cur_settings = self._settings_loader()
+        updated = UpdateSettings(
+            github_repo=github_repo.strip(),
+            mirror_prefix=mirror_prefix.strip(),
+            auto_check=bool(auto_check),
+            skipped_version=cur_settings.skipped_version,
+        )
+        self._settings_saver(updated)
+        return updated

@@ -510,7 +510,12 @@ class MainWindow(tk.Tk):
         self.selected_serial = ""
         self._adb_devices: list[AdbDeviceInfo] = []
         self._device_popup: tk.Toplevel | None = None
-        self._pending_update = None
+        from core.updater import UpdateManager
+
+        self._update_manager = UpdateManager()
+        self._update_listener = self._on_update_snapshot
+        self._update_manager.subscribe(self._update_listener)
+        self._update_dialog: tk.Toplevel | None = None
 
         self._set_window_icon()
         self._init_fonts()
@@ -557,6 +562,18 @@ class MainWindow(tk.Tk):
         root.pack(fill="both", expand=True, padx=T.PAD, pady=T.PAD)
 
         self._build_header(root)
+        self._banner_host = tk.Frame(root, bg=T.BG)
+        self._banner_host.pack(fill="x", pady=(T.PAD_S, 0))
+        from gui.update_dialog import UpdateBanner
+
+        self.update_banner = UpdateBanner(
+            self._banner_host,
+            on_open=self.open_update_dialog,
+            on_download=self._start_bg_update_download,
+            on_cancel=self._update_manager.cancel_download,
+            on_restart=self._install_ready_update,
+            on_dismiss=self._update_manager.dismiss_banner,
+        )
         body = tk.Frame(root, bg=T.BG)
         body.pack(fill="both", expand=True, pady=(T.PAD, 0))
         body.grid_columnconfigure(0, weight=0, minsize=T.SIDEBAR_W)
@@ -1327,13 +1344,22 @@ class MainWindow(tk.Tk):
         HistoryDialog(self, on_pick=self._replay_record)
 
     def open_update_dialog(self) -> None:
-        """打开软件更新弹窗。"""
+        """打开软件更新弹窗（已打开时直接置顶）。"""
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.winfo_exists():
+                    self._update_dialog.lift()
+                    self._update_dialog.focus_force()
+                    return
+            except Exception:
+                self._update_dialog = None
         from gui.update_dialog import UpdateDialog
 
-        UpdateDialog(
+        self._update_dialog = UpdateDialog(
             self,
+            manager=self._update_manager,
             on_restart_for_update=self._exit_for_update,
-            initial_result=self._pending_update,
+            is_busy_running=lambda: self.state.running,
         )
 
     def _exit_for_update(self) -> None:
@@ -1344,30 +1370,71 @@ class MainWindow(tk.Tk):
     def _trigger_auto_update_check(self) -> None:
         if self.mock:
             return
-        from core.updater import check_github_release, load_update_settings
+        from core.updater import load_update_settings
 
         settings = load_update_settings()
         if not settings.auto_check or not settings.github_repo:
             return
+        self._update_manager.check_async(settings, silent=True)
 
-        def _worker() -> None:
-            res = check_github_release(
-                settings.github_repo,
-                current_version=APP_VERSION,
-                mirror_prefix=settings.mirror_prefix,
-            )
-            if res.status == "update_available" and res.release is not None:
-                self._pending_update = res
-                try:
-                    self.after(0, lambda v=res.release.version: self._mark_update_available(v))
-                except Exception:
-                    pass
+    def _on_update_snapshot(self, snap) -> None:
+        try:
+            self.after(0, lambda s=snap: self._sync_update_ui(s))
+        except Exception:
+            pass
 
-        threading.Thread(target=_worker, name="auto-update-check", daemon=True).start()
+    def _sync_update_ui(self, snap) -> None:
+        if not self._alive:
+            return
+        show_banner = self.update_banner.render_snapshot(snap)
+        if show_banner:
+            if not self.update_banner.winfo_ismapped():
+                self.update_banner.pack(fill="x")
+        elif self.update_banner.winfo_ismapped():
+            self.update_banner.pack_forget()
 
-    def _mark_update_available(self, version: str) -> None:
-        self.update_btn.set_text(f"发现新版本 v{version}")
-        self.update_btn.set_fg(T.OK)
+        if snap.phase == "update_available" and snap.release is not None:
+            self.update_btn.set_text(f"发现新版本 v{snap.release.version}")
+            self.update_btn.set_fg(T.OK)
+        elif snap.phase == "downloading":
+            pct = int(snap.progress_ratio * 100) if snap.total_bytes > 0 else 0
+            self.update_btn.set_text(f"下载更新 {pct}%")
+            self.update_btn.set_fg(T.INFO)
+        elif snap.phase == "verifying":
+            self.update_btn.set_text("校验更新中…")
+            self.update_btn.set_fg(T.WARN)
+        elif snap.phase == "ready" and snap.release is not None:
+            self.update_btn.set_text(f"v{snap.release.version} 已就绪 · 点击安装")
+            self.update_btn.set_fg(T.OK)
+        else:
+            self.update_btn.set_text(f"v{APP_VERSION} · 检查更新")
+            self.update_btn.set_fg(T.TEXT_MUTED)
+
+    def _start_bg_update_download(self) -> None:
+        self._update_manager.start_download()
+
+    def _install_ready_update(self) -> None:
+        snap = self._update_manager.snapshot()
+        if snap.installer_path is None:
+            self.open_update_dialog()
+            return
+        if self.state.running:
+            if not ask_confirm(
+                self,
+                "任务运行中",
+                "当前正在执行抢票或倒计时任务，立即重启安装会中断任务。确认要停止并立即升级吗？",
+                ok_text="停止并升级",
+                danger=True,
+            ):
+                return
+        from core.updater import UpdateError, launch_installer
+
+        try:
+            launch_installer(snap.installer_path)
+        except UpdateError as exc:
+            self.set_footer(str(exc), error=True)
+            return
+        self._exit_for_update()
 
     def _replay_record(self, record) -> None:
         """把某次历史日志加载进日志面板。"""
