@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f7f7f5;
+  --bg-muted: #efefec;
+  --card: #ffffff;
+  --card-hover: #fafaf9;
+  --border: #e5e5e2;
+  --border-strong: #d0d0cb;
+  --text: #141412;
+  --text-muted: #686862;
+  --text-faint: #989891;
+  --accent: #0a0a0a;
+  --accent-fg: #ffffff;
+  --accent-hover: #262623;
+  --ok: #169454;
+  --ok-bg: #e7f6ee;
+  --warn: #c47e14;
+  --warn-bg: #fcf3e1;
+  --err: #c93838;
+  --err-bg: #fbeaea;
+  --info: #2563eb;
+  --info-bg: #eaf1fe;
+}
+
+.dark {
+  --bg: #0c0c0e;
+  --bg-muted: #16161a;
+  --card: #131316;
+  --card-hover: #1b1b20;
+  --border: #25252b;
+  --border-strong: #35353e;
+  --text: #f3f3f1;
+  --text-muted: #9c9ca6;
+  --text-faint: #676770;
+  --accent: #fafafa;
+  --accent-fg: #0c0c0e;
+  --accent-hover: #e2e2e0;
+  --ok: #34d399;
+  --ok-bg: rgba(16, 185, 129, 0.14);
+  --warn: #fbbf24;
+  --warn-bg: rgba(245, 158, 11, 0.14);
+  --err: #f87171;
+  --err-bg: rgba(239, 68, 68, 0.14);
+  --info: #60a5fa;
+  --info-bg: rgba(59, 130, 246, 0.14);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: "Microsoft YaHei UI", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-faint);
+}
