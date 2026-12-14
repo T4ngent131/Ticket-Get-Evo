@@ -1,0 +1,118 @@
+name: Release Windows Tauri Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：手动触发时的版本号（例如 2.0.0），留空则读取 core/version.py"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build React frontend
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install uiautomator2 PyYAML ntplib rapidocr-onnxruntime av opencv-python pillow tzdata pyinstaller
+
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests -q
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build Tauri v2 executable
+        shell: pwsh
+        run: |
+          .\ui\node_modules\.bin\tauri.cmd build --no-bundle --ci -c '{"build":{"beforeBuildCommand":""}}'
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y
+          }
+
+      - name: Package Python sidecar + Tauri exe into Setup installer
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.tag }}"
+          if (-not $ver -and "${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          }
+          if (-not $ver) {
+            $ver = (python -c "from core.version import APP_VERSION; print(APP_VERSION)").Trim()
+          }
+          Write-Output "VERSION=$ver" >> $env:GITHUB_ENV
+          python tools/build_exe.py --sidecar --tauri-exe src-tauri/target/release/ticket-get.exe --installer --version $ver
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TicketBot-Setup-Windows
+          path: |
+            dist/TicketBot-Setup-*.exe
+            dist/TicketBot-Setup-*.exe.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = $env:VERSION
+          $tag = "${{ github.ref_name }}"
+          $setup = "dist/TicketBot-Setup-$ver.exe"
+          $sha = "dist/TicketBot-Setup-$ver.exe.sha256"
+          $notes = @"
+          ### 更新内容（$tag）
+          - **全新 Tauri v2 + React / TypeScript / Tailwind 桌面端 UI**：
+            - Linear / Cursor 风格极简浅色默认 + 深浅色一键切换。
+            - 左侧窄导航栏拆分为 **抢票台**、**场次库**、**运行历史**、**设置与更新** 4 个专注视图，底部实时显示设备与运行模式状态。
+            - 抢票台支持 9 步耗时时间轴、大号倒计时、人工接管横幅与实时日志过滤/复制；场次库支持链接拉取、真机抓取与可视化 SKU 格子点选。
+            - 内置更新支持顶部非打扰横幅、Markdown 富文本排版、三段式进度与后台下载。
+          - **校验**：包含 ``TicketBot-Setup-$ver.exe`` 及对应的 ``.sha256`` 校验文件。
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setup $sha --clobber
+          } else {
+            gh release create $tag $setup $sha --title $tag --notes-file $notesFile
+          }

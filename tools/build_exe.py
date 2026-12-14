@@ -215,6 +215,71 @@ def build(onefile: bool, clean: bool, *, console: bool = False, with_adb: bool =
     return 1
 
 
+def build_sidecar(clean: bool, *, with_adb: bool = True, tauri_exe: Path | None = None) -> int:
+    """把 api_launcher.py 打成 ticketbot-api.exe sidecar，并与 Tauri 主程序合并到 dist/TicketBot/。"""
+    dist = ROOT / "dist"
+    work = ROOT / "build"
+    if clean:
+        for path in (dist, work):
+            if path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+
+    api_entry = ROOT / "api_launcher.py"
+    if not api_entry.is_file():
+        print(f"Sidecar 入口不存在：{api_entry}", file=sys.stderr)
+        return 2
+
+    sidecar_name = "ticketbot-api"
+    args = [
+        sys.executable, "-m", "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--console",
+        "--name", sidecar_name,
+        "--distpath", str(dist),
+        "--workpath", str(work),
+        "--specpath", str(work),
+    ]
+    for source, target in DATAS:
+        sep = ";" if sys.platform.startswith("win") else ":"
+        args += ["--add-data", f"{ROOT / source}{sep}{target}"]
+    for pkg in COLLECT_DATA:
+        args += ["--collect-data", pkg]
+    for pkg in COLLECT_BINARIES:
+        args += ["--collect-binaries", pkg]
+    for module in HIDDEN_IMPORTS:
+        args += ["--hidden-import", module]
+    for module in EXCLUDES:
+        args += ["--exclude-module", module]
+    args.append(str(api_entry))
+
+    print("执行 Sidecar 打包：", " ".join(args))
+    result = subprocess.run(args, cwd=str(ROOT))
+    if result.returncode != 0:
+        print(f"Sidecar 打包失败，退出码 {result.returncode}", file=sys.stderr)
+        return result.returncode
+
+    raw_dir = dist / sidecar_name
+    target_dir = dist / APP_NAME
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+    raw_dir.rename(target_dir)
+
+    sidecar_exe = target_dir / f"{sidecar_name}.exe"
+    if not sidecar_exe.is_file():
+        print(f"未找到 Sidecar 可执行文件：{sidecar_exe}", file=sys.stderr)
+        return 1
+    if with_adb:
+        bundle_adb(target_dir)
+    if tauri_exe is not None:
+        if not tauri_exe.is_file():
+            print(f"未找到 Tauri 主程序：{tauri_exe}", file=sys.stderr)
+            return 2
+        shutil.copy2(tauri_exe, target_dir / f"{APP_NAME}.exe")
+        print(f"已合入 Tauri 主程序 → {target_dir / f'{APP_NAME}.exe'}")
+    return 0
+
+
 def build_installer(version: str) -> int:
     """调用 Inno Setup 把 dist/TicketBot 打包成 Setup 安装程序。"""
     iscc = find_iscc()
@@ -265,15 +330,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--console", action="store_true", help="带控制台窗口（排查启动闪退用）")
     parser.add_argument("--no-adb", action="store_true", help="不内置 adb.exe")
     parser.add_argument("--installer", action="store_true", help="继续用 Inno Setup 生成 Setup.exe 安装包")
+    parser.add_argument("--sidecar", action="store_true", help="打包 Python API Sidecar (ticketbot-api.exe)")
+    parser.add_argument("--tauri-exe", default="", help="将编译好的 Tauri 主程序复制为 dist/TicketBot/TicketBot.exe")
     parser.add_argument("--version", default=APP_VERSION, help=f"安装包版本号（默认 {APP_VERSION}）")
     args = parser.parse_args(argv)
     check_env()
-    rc = build(
-        onefile=args.onefile and not args.installer,
-        clean=not args.no_clean,
-        console=args.console,
-        with_adb=not args.no_adb,
-    )
+    if args.sidecar:
+        tauri_path = Path(args.tauri_exe) if args.tauri_exe else None
+        rc = build_sidecar(
+            clean=not args.no_clean,
+            with_adb=not args.no_adb,
+            tauri_exe=tauri_path,
+        )
+    else:
+        rc = build(
+            onefile=args.onefile and not args.installer,
+            clean=not args.no_clean,
+            console=args.console,
+            with_adb=not args.no_adb,
+        )
     if rc != 0:
         return rc
     if args.installer:

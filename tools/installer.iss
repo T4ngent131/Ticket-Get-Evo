@@ -2,7 +2,7 @@
 ; 由 tools/build_exe.py --installer 自动调用
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.1"
+  #define MyAppVersion "2.0.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\TicketBot"
@@ -44,6 +44,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 
 [Files]
 Source: "{#SourceDistDir}\TicketBot.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDistDir}\ticketbot-api.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDistDir}\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDistDir}\adb\*"; DestDir: "{app}\adb"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 控件定位表：随版本同步更新内置定位表
