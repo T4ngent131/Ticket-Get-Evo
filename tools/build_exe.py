@@ -39,6 +39,7 @@ DATAS = [
     ("config", "config"),
     ("selectors", "selectors"),
     ("assets", "assets"),
+    ("ui/dist", "ui_dist"),
 ]
 
 HIDDEN_IMPORTS = [
@@ -61,6 +62,13 @@ HIDDEN_IMPORTS = [
     "pyclipper",
     "shapely",
     "av",
+    "webview",
+    "webview.platforms.edgechromium",
+    "webview.platforms.winforms",
+    "clr_loader",
+    "pythonnet",
+    "bottle",
+    "proxy_tools",
 ]
 
 COLLECT_DATA = [
@@ -68,11 +76,17 @@ COLLECT_DATA = [
     "adbutils",
     "tzdata",
     "rapidocr_onnxruntime",
+    "webview",
+    "clr_loader",
+    "pythonnet",
 ]
 
 COLLECT_BINARIES = [
     "onnxruntime",
     "av",
+    "webview",
+    "clr_loader",
+    "pythonnet",
 ]
 
 # 明确排除的重型/无关模块，减小体积。

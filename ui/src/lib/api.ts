@@ -16,7 +16,7 @@ let cachedConfig: BackendConfig | null = null;
 
 async function resolveBackend(): Promise<BackendConfig> {
   if (cachedConfig) return cachedConfig;
-  const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+  const win = window as unknown as { __TAURI_INTERNALS__?: unknown; __TICKETBOT_TOKEN__?: string };
   if (win.__TAURI_INTERNALS__) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
@@ -27,8 +27,9 @@ async function resolveBackend(): Promise<BackendConfig> {
       // fallback to default local dev URL
     }
   }
+  const pyToken = win.__TICKETBOT_TOKEN__ || "";
   const envBase = (import.meta.env.VITE_API_BASE as string | undefined) || "";
-  cachedConfig = { baseUrl: envBase, token: "" };
+  cachedConfig = { baseUrl: envBase, token: pyToken };
   return cachedConfig;
 }
 
@@ -166,15 +167,41 @@ export const api = {
 };
 
 export async function exitTauriApp(): Promise<void> {
-  const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: unknown;
+    pywebview?: { api?: { exit_app?: () => Promise<void> | void } };
+  };
   if (win.__TAURI_INTERNALS__) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("exit_app");
+      return;
     } catch {
       // ignore
     }
   }
+  if (win.pywebview?.api?.exit_app) {
+    try {
+      await win.pywebview.api.exit_app();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function pickLocalInstallerFile(): Promise<string | null> {
+  const win = window as unknown as {
+    pywebview?: { api?: { pick_installer_file?: () => Promise<string> } };
+  };
+  if (win.pywebview?.api?.pick_installer_file) {
+    try {
+      const p = await win.pywebview.api.pick_installer_file();
+      return p || null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export function connectEvents(onState: (snap: AppSnapshot) => void): () => void {

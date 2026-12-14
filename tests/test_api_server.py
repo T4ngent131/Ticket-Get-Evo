@@ -51,6 +51,30 @@ class ApiServerTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_static_dir_serves_index_with_token_while_api_requires_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = tmp_path / "dist"
+            dist.mkdir()
+            (dist / "index.html").write_text("<html><head><title>TG</title></head><body>ok</body></html>", encoding="utf-8")
+            (dist / "app.js").write_text("console.log(1);", encoding="utf-8")
+            rt = ApiRuntime(shows_dir=tmp_path / "shows")
+            srv = TicketBotApiServer(("127.0.0.1", 0), rt, token="tok99", static_dir=dist)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                with urllib.request.urlopen(f"{base}/", timeout=5.0) as r:
+                    html = r.read().decode("utf-8")
+                self.assertIn('window.__TICKETBOT_TOKEN__="tok99"', html)
+                with urllib.request.urlopen(f"{base}/app.js", timeout=5.0) as r:
+                    self.assertIn("console.log(1);", r.read().decode("utf-8"))
+                code, _ = self._request(base, "/api/health")
+                self.assertEqual(code, 401)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
     def test_shows_crud_mock_run_and_history_security(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

@@ -10,6 +10,7 @@ import base64
 import hmac
 import io
 import json
+import mimetypes
 import signal
 import sys
 import threading
@@ -192,7 +193,9 @@ class ApiRuntime:
         )
 
 
-def _make_handler(runtime: ApiRuntime, token: str):
+def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = None):
+    static_root = static_dir.resolve() if static_dir is not None else None
+
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -238,13 +241,48 @@ def _make_handler(runtime: ApiRuntime, token: str):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _serve_static(self, raw_path: str) -> None:
+            if static_root is None:
+                self._send_json(404, {"error": "not_found"})
+                return
+            rel = urllib.parse.unquote(raw_path).lstrip("/")
+            candidate = (static_root / rel).resolve() if rel else (static_root / "index.html")
+            if candidate != static_root and static_root not in candidate.parents:
+                self._send_json(403, {"error": "forbidden"})
+                return
+            if not candidate.is_file():
+                candidate = static_root / "index.html"
+                if not candidate.is_file():
+                    self._send_json(404, {"error": "not_found"})
+                    return
+            data = candidate.read_bytes()
+            ctype, _ = mimetypes.guess_type(str(candidate))
+            if candidate.name == "index.html":
+                ctype = "text/html; charset=utf-8"
+                if token:
+                    html = data.decode("utf-8", errors="replace")
+                    inject = f"<script>window.__TICKETBOT_TOKEN__={json.dumps(token)};</script></head>"
+                    html = html.replace("</head>", inject, 1)
+                    data = html.encode("utf-8")
+            elif ctype and ctype.startswith("text/"):
+                ctype = f"{ctype}; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store" if candidate.name == "index.html" else "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(parsed.query)
+            path = parsed.path
+            if not path.startswith("/api/"):
+                self._serve_static(path)
+                return
             if not self._authorized(query):
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            path = parsed.path
             try:
                 if path == "/api/health":
                     self._send_json(
@@ -682,10 +720,12 @@ class TicketBotApiServer(ThreadingHTTPServer):
         runtime: ApiRuntime,
         *,
         token: str = "",
+        static_dir: Path | None = None,
     ) -> None:
         self.runtime = runtime
         self.token = token
-        super().__init__(server_address, _make_handler(runtime, token))
+        self.static_dir = static_dir
+        super().__init__(server_address, _make_handler(runtime, token, static_dir=static_dir))
 
 
 def main(argv: list[str] | None = None) -> int:

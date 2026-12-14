@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
-import { api, exitTauriApp, formatBytes, formatEta, formatSpeed } from "../lib/api";
+import { api, exitTauriApp, formatBytes, formatEta, formatSpeed, pickLocalInstallerFile } from "../lib/api";
 import { UpdateSnapshot } from "../types/ticket";
 import { MarkdownNotes } from "../components/MarkdownNotes";
 
@@ -273,9 +273,19 @@ export function SettingsUpdateView({ update, isRunning }: Props) {
               <input
                 value={localPath}
                 onChange={(e) => setLocalPath(e.target.value)}
-                placeholder="输入本地 TicketBot-Setup-*.exe 完整路径…"
+                placeholder="输入或选择本地 TicketBot-Setup-*.exe…"
                 className="flex-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[12px] text-[var(--text)]"
               />
+              <button
+                type="button"
+                onClick={async () => {
+                  const picked = await pickLocalInstallerFile();
+                  if (picked) setLocalPath(picked);
+                }}
+                className="rounded-md border border-[var(--border)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-muted)] hover:bg-[var(--bg-muted)]"
+              >
+                浏览…
+              </button>
               <button
                 type="button"
                 onClick={() => void handleLocalInstall()}

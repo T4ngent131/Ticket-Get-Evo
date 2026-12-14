@@ -40,6 +40,13 @@ def main() -> int:
 
         ensure_user_data(verbose=True)
         setup_bundled_adb()
+        if "--tk" not in sys.argv:
+            try:
+                from gui.webview_app import main as webview_main
+
+                return webview_main()
+            except BaseException:
+                _write_crash(*sys.exc_info())
         from gui.app import main as gui_main
 
         return gui_main()
