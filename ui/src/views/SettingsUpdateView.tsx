@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
-import { api, formatBytes, formatEta, formatSpeed } from "../lib/api";
+import { api, exitTauriApp, formatBytes, formatEta, formatSpeed } from "../lib/api";
 import { UpdateSnapshot } from "../types/ticket";
 import { MarkdownNotes } from "../components/MarkdownNotes";
 
@@ -46,6 +46,7 @@ export function SettingsUpdateView({ update, isRunning }: Props) {
     }
     try {
       await api.installReadyUpdate(true);
+      await exitTauriApp();
     } catch (e) {
       setMsg((e as Error).message);
     }
@@ -55,6 +56,7 @@ export function SettingsUpdateView({ update, isRunning }: Props) {
     if (!localPath.trim()) return;
     try {
       await api.installLocalUpdate(localPath.trim());
+      await exitTauriApp();
     } catch (e) {
       setMsg((e as Error).message);
     }

@@ -50,6 +50,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getHealth: () =>
+    requestJson<{ ok: boolean; version: string; current_version: string; mock_default: boolean }>("/api/health"),
   getState: () => requestJson<AppSnapshot>("/api/state"),
   getDevices: () => requestJson<{ devices: DeviceInfo[] }>("/api/devices"),
   getShows: (mock = false) => requestJson<{ shows: ShowItem[] }>(`/api/shows?mock=${mock ? "1" : "0"}`),
@@ -162,6 +164,18 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
 };
+
+export async function exitTauriApp(): Promise<void> {
+  const win = window as unknown as { __TAURI_INTERNALS__?: unknown };
+  if (win.__TAURI_INTERNALS__) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("exit_app");
+    } catch {
+      // ignore
+    }
+  }
+}
 
 export function connectEvents(onState: (snap: AppSnapshot) => void): () => void {
   let es: EventSource | null = null;

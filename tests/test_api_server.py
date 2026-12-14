@@ -124,6 +124,33 @@ class ApiServerTest(unittest.TestCase):
 
                     code, _ = self._request(base, "/api/shows", method="DELETE", body={"path": show_path})
                     self.assertEqual(code, 200, saved)
+
+                    # /api/devices 与 /api/history 回归测试
+                    from core.device import AdbDeviceInfo
+
+                    with patch(
+                        "core.api_server.list_adb_devices",
+                        return_value=[AdbDeviceInfo(serial="abc123", state="device", model="V1914A")],
+                    ):
+                        code, dev_res = self._request(base, "/api/devices")
+                        self.assertEqual(code, 200, dev_res)
+                        self.assertEqual(dev_res["devices"][0]["online"], True)
+                        self.assertIn("V1914A", dev_res["devices"][0]["display_name"])
+
+                    log_dir_tmp = tmp_path / "logs"
+                    log_dir_tmp.mkdir(parents=True, exist_ok=True)
+                    sample_log = log_dir_tmp / "测试演出_20261214_150000_gui.log"
+                    sample_log.write_text("[15:00:00] [INFO] [runner] 启动\n[15:00:01] [RESULT] [runner] SUCCESS 完成\n", encoding="utf-8")
+                    with patch.dict(os.environ, {"TICKETBOT_LOG_DIR": str(log_dir_tmp)}):
+                        code, hist_res = self._request(base, "/api/history")
+                        self.assertEqual(code, 200, hist_res)
+                        self.assertEqual(len(hist_res["runs"]), 1)
+                        self.assertEqual(hist_res["runs"][0]["line_count"], 2)
+                        code, log_res = self._request(
+                            base, f"/api/history/log?path={urllib.parse.quote(str(sample_log))}"
+                        )
+                        self.assertEqual(code, 200, log_res)
+                        self.assertEqual(len(log_res["lines"]), 2)
                 finally:
                     srv.shutdown()
                     srv.server_close()

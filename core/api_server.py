@@ -23,6 +23,7 @@ from core.config_loader import ConfigError, load_config
 from core.device import Device, list_adb_devices
 from core.logger import setup_logger
 from core.page_extractor import capture_from_device
+from core.paths import ensure_user_data, setup_bundled_adb
 from core.pixel_probe import is_sku_card_available
 from core.selectors import load_selectors
 from core.show_store import (
@@ -269,9 +270,9 @@ def _make_handler(runtime: ApiRuntime, token: str):
                                     "serial": d.serial,
                                     "state": d.state,
                                     "model": d.model,
-                                    "display_name": d.display_name(),
-                                    "short_label": d.short_label(),
-                                    "online": d.is_online(),
+                                    "display_name": d.display_name,
+                                    "short_label": d.short_label,
+                                    "online": d.is_online,
                                 }
                                 for d in devs
                             ]
@@ -320,7 +321,7 @@ def _make_handler(runtime: ApiRuntime, token: str):
                                     "stamp_text": r.stamp_text,
                                     "label": r.label,
                                     "outcome": r.outcome,
-                                    "line_count": r.line_count,
+                                    "line_count": r.log_lines,
                                     "is_success": r.is_success,
                                 }
                                 for r in runs
@@ -695,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mock", action="store_true")
     args = parser.parse_args(argv)
 
+    ensure_user_data()
+    setup_bundled_adb()
     runtime = ApiRuntime(mock_default=args.mock)
     server = TicketBotApiServer((args.host, args.port), runtime, token=args.token)
     actual_port = server.server_address[1]
