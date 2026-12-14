@@ -26,26 +26,29 @@ class _JsBridge:
     def __init__(self, runtime: ApiRuntime, server: TicketBotApiServer) -> None:
         self._runtime = runtime
         self._server = server
-        self.window = None
+        self._window = None
+
+    def _set_window(self, window) -> None:
+        self._window = window
 
     def exit_app(self) -> None:
         if self._runtime.app_state.running:
             self._runtime.app_state.stop()
         self._runtime.update_manager.cancel_download()
         threading.Thread(target=self._server.shutdown, daemon=True).start()
-        if self.window is not None:
+        if self._window is not None:
             try:
-                self.window.destroy()
+                self._window.destroy()
             except Exception:
                 pass
 
     def pick_installer_file(self) -> str:
-        if self.window is None:
+        if self._window is None:
             return ""
         try:
             import webview
 
-            picked = self.window.create_file_dialog(
+            picked = self._window.create_file_dialog(
                 webview.OPEN_DIALOG,
                 file_types=("安装包 (*.exe)",),
             )
@@ -84,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
         js_api=bridge,
         background_color="#F7F7F5",
     )
-    bridge.window = window
+    bridge._set_window(window)
 
     try:
         webview.start(gui="edgechromium")

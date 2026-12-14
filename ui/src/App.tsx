@@ -9,7 +9,7 @@ import { HistoryView } from "./views/HistoryView";
 import { SettingsUpdateView } from "./views/SettingsUpdateView";
 
 const EMPTY_SNAPSHOT: AppSnapshot = {
-  version: "2.0.0",
+  version: "2.0.1",
   selected_serial: "",
   current_config_path: "",
   auto_leak: false,
@@ -32,7 +32,7 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
   logs: { version: 0, items: [] },
   update: {
     phase: "idle",
-    current_version: "2.0.0",
+    current_version: "2.0.1",
     message: "",
     downloaded_bytes: 0,
     total_bytes: 0,
@@ -72,14 +72,14 @@ export default function App() {
         setShows(res.shows);
         if (preferPath) {
           setSelectedShowPath(preferPath);
-        } else if (res.shows.length > 0 && !res.shows.some((s) => s.path === selectedShowPath)) {
-          setSelectedShowPath(res.shows[0].path);
+        } else if (res.shows.length > 0) {
+          setSelectedShowPath((cur) => (res.shows.some((s) => s.path === cur) ? cur : res.shows[0].path));
         }
       } catch {
         // ignore
       }
     },
-    [mockMode, selectedShowPath]
+    [mockMode]
   );
 
   const refreshDevices = useCallback(async () => {

@@ -1,6 +1,6 @@
 [package]
 name = "ticket-get"
-version = "2.0.0"
+version = "2.0.1"
 description = "Ticket-Get · 真机抢票助手"
 authors = ["TicketBot"]
 edition = "2021"

@@ -75,6 +75,20 @@ class ApiServerTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_webview_js_bridge_exposes_only_safe_methods(self) -> None:
+        from gui.webview_app import _JsBridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = ApiRuntime(shows_dir=Path(tmp) / "shows")
+            srv = TicketBotApiServer(("127.0.0.1", 0), rt)
+            try:
+                bridge = _JsBridge(rt, srv)
+                bridge._set_window(object())
+                public_attrs = sorted(n for n in dir(bridge) if not n.startswith("_"))
+                self.assertEqual(public_attrs, ["exit_app", "pick_installer_file"])
+            finally:
+                srv.server_close()
+
     def test_shows_crud_mock_run_and_history_security(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

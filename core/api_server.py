@@ -323,7 +323,7 @@ def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = Non
                     for e in entries:
                         form = {}
                         try:
-                            cfg = load_config(e.path)
+                            cfg = e.cfg if e.cfg is not None else load_config(e.path)
                             form = config_to_form_dict(cfg)
                         except Exception:
                             pass
@@ -399,6 +399,7 @@ def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = Non
                 self._send_json(500, {"error": str(exc)})
 
         def _handle_sse(self) -> None:
+            self.close_connection = True
             self.send_response(200)
             self._send_cors_headers()
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
