@@ -186,6 +186,11 @@ def _run_cli(args, cfg, logger) -> int:
         if args.auto_leak or ask_yes_no("转入捡漏模式？[y/N] "):
             try:
                 return run_leak_then_flow(driver, cfg, flow, logger)
+            except TakeoverRequired as inner:
+                logger.result("TAKEOVER %s", inner.reason)
+                wait_human(driver, inner.reason, logger, cfg.human.beep)
+                logger.result("TAKEOVER_DONE 人工接管结束（%s）", inner.reason)
+                return EXIT_OK
             except RiskControlError as inner:
                 logger.result("RISK_STOP %s", inner)
                 return EXIT_RISK

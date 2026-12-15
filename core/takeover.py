@@ -138,9 +138,17 @@ def wait_human(
         if listener is not None and listener.is_set():
             logger.info("检测到人工确认（回车），继续")
             return True
-        if marker and not driver.has_marker(marker):
-            logger.info("页面已离开「%s」，人工接管完成", reason)
-            return True
+        if marker:
+            if marker in ("slider_markers", "payment_page_markers"):
+                try:
+                    still_present = driver.has_marker(marker, check_app_current=True)
+                except TypeError:
+                    still_present = driver.has_marker(marker)
+            else:
+                still_present = driver.has_marker(marker)
+            if not still_present:
+                logger.info("页面已离开「%s」，人工接管完成", reason)
+                return True
         if now_fn() >= deadline:
             logger.warning("人工接管等待超时（%.0f 秒），请自行确认订单状态（票可能已超时释放）", timeout_s)
             return False

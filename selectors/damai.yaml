@@ -32,7 +32,7 @@ congestion_retry_button:
   resource_id: ""
   texts: ["再试一次", "重试", "刷新", "我知道了", "确定"]
 slider_markers:        # 出现任一 = 滑块/验证，转人工
-  texts: ["滑块", "请拖动", "安全验证", "验证码"]
+  texts: ["滑块", "请拖动", "拖动滑块", "向右滑动", "安全验证", "人机验证", "验证码"]
 seat_page_markers:     # 出现任一 = 选座页，转人工（seat.mode=manual 或 no_seat 时意外进入也转）
   texts: ["选座", "请选择座位"]
 risk_markers:          # 安全红线用，出现累计计数

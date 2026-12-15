@@ -6,8 +6,9 @@ import logging
 import unittest
 from types import SimpleNamespace
 
-from core.errors import RiskControlError
-from core.monitor import is_buyable, run_leak
+from core.device import Device
+from core.errors import RiskControlError, TakeoverRequired
+from core.monitor import LEAK_MIN_INTERVAL_S, is_buyable, run_leak
 
 
 def _logger() -> logging.Logger:
@@ -124,6 +125,75 @@ class MonitorUnitTest(unittest.TestCase):
                 now_fn=lambda: 0.0,
                 max_rounds=2,
             )
+
+    def test_device_pull_to_refresh_prefers_scrcpy_swipe(self) -> None:
+        swipes: list[tuple] = []
+
+        class _Stream:
+            def is_control_ready(self) -> bool:
+                return True
+
+            def swipe(self, x1, y1, x2, y2, **kwargs) -> bool:
+                swipes.append((x1, y1, x2, y2, kwargs))
+                return True
+
+        class _Raw:
+            def swipe_ext(self, *_a, **_kw):
+                raise AssertionError("should not use slow raw.swipe_ext when scrcpy is ready")
+
+        dev = Device("serial-1")
+        dev._raw = _Raw()
+        dev._screen_stream = _Stream()
+        dev._display_size = (1080, 2340)
+        self.assertTrue(dev.pull_to_refresh())
+        self.assertEqual(len(swipes), 1)
+        self.assertEqual(swipes[0][:4], (540, int(2340 * 0.28), 540, int(2340 * 0.72)))
+
+    def test_run_leak_subtracts_round_overhead_and_keeps_min_period(self) -> None:
+        now = [0.0]
+        sleeps: list[float] = []
+
+        class _SlowRefreshDriver(_DummyDriver):
+            def refresh_page(self, mode: str = "pull") -> bool:
+                now[0] += 0.4
+                return super().refresh_page(mode)
+
+        def fake_sleep(s: float) -> None:
+            sleeps.append(round(s, 3))
+            now[0] += s
+
+        ok = run_leak(
+            _SlowRefreshDriver(buy_btn=True, sold_out=True),
+            _cfg(interval=3.0, refresh="pull"),
+            _DummyFlow(),
+            _logger(),
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            max_rounds=3,
+            jitter_fn=lambda v: v,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(sleeps, [2.6, 2.6])
+        self.assertGreaterEqual(LEAK_MIN_INTERVAL_S, 2.0)
+
+    def test_run_leak_raises_takeover_on_slider(self) -> None:
+        class _SliderDriver(_DummyDriver):
+            def has_marker(self, name: str, **_kwargs) -> bool:
+                if name == "slider_markers":
+                    return True
+                return super().has_marker(name)
+
+        with self.assertRaises(TakeoverRequired) as ctx:
+            run_leak(
+                _SliderDriver(),
+                _cfg(),
+                _DummyFlow(),
+                _logger(),
+                sleep_fn=lambda s: None,
+                now_fn=lambda: 0.0,
+                max_rounds=2,
+            )
+        self.assertEqual(ctx.exception.reason, "slider")
 
 
 if __name__ == "__main__":

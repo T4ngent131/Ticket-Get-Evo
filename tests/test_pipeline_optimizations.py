@@ -6,6 +6,7 @@ import logging
 import os
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -576,6 +577,308 @@ class PaymentDetectionAndFrameReuseTest(unittest.TestCase):
         with drv.frame(reuse_fresh_s=0.35):
             self.assertTrue(drv.exists_by_name("submit_order_button"))
         self.assertEqual(dev.raw.dumps, 2)
+
+
+class SecurityShieldAndRecoveryTest(unittest.TestCase):
+    def test_slider_marker_detects_container_activity_without_extra_rpc_on_normal_page(self) -> None:
+        damai_xml = '<hierarchy><node package="cn.damai" text="提交订单" bounds="[0,0][100,50]"/></hierarchy>'
+
+        class _Raw:
+            def __init__(self, act: str) -> None:
+                self.act = act
+                self.app_current_calls = 0
+
+            def dump_hierarchy(self, **_kwargs) -> str:
+                return damai_xml
+
+            def app_current(self) -> dict[str, str]:
+                self.app_current_calls += 1
+                return {"package": "cn.damai", "activity": self.act}
+
+        class _Dev:
+            def __init__(self, act: str) -> None:
+                self.raw = _Raw(act)
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {"slider_markers": Selector("slider_markers", texts=("滑块", "安全验证"))},
+        )
+        drv_norm = Driver(_Dev(".OrderActivity"), selectors, logging.getLogger("test.shield"), enable_ocr_fallback=False)
+        with drv_norm.frame():
+            self.assertFalse(drv_norm.has_marker("slider_markers"))
+        self.assertEqual(drv_norm.device.raw.app_current_calls, 0)
+
+        drv_shield = Driver(
+            _Dev("com.alibaba.wireless.security.open.middletier.fc.ui.ContainerActivity"),
+            selectors,
+            logging.getLogger("test.shield"),
+            enable_ocr_fallback=False,
+        )
+        with drv_shield.frame():
+            self.assertTrue(drv_shield.has_marker("slider_markers", check_app_current=True))
+        self.assertEqual(drv_shield.device.raw.app_current_calls, 1)
+
+    def test_submit_detects_container_activity_immediately_sharing_app_current(self) -> None:
+        clock = _Clock(100.0)
+        damai_xml = (
+            '<hierarchy>'
+            '<node package="cn.damai" text="选择观演人" bounds="[40,300][300,360]" enabled="true"/>'
+            '<node package="cn.damai" text="张三" bounds="[120,600][300,660]" enabled="true"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/checkbox" checked="true" bounds="[900,600][980,660]" enabled="true"/>'
+            '<node package="cn.damai" text="提交订单" bounds="[100,2000][900,2140]" enabled="true" clickable="true"/>'
+            '</hierarchy>'
+        )
+
+        class _Raw:
+            def __init__(self) -> None:
+                self.app_current_calls = 0
+                self.submitted = False
+
+            def dump_hierarchy(self, **_kwargs) -> str:
+                return damai_xml
+
+            def app_current(self) -> dict[str, str]:
+                self.app_current_calls += 1
+                if self.submitted:
+                    return {"package": "cn.damai", "activity": "com.alibaba.wireless.security.open.middletier.fc.ui.ContainerActivity"}
+                return {"package": "cn.damai", "activity": ".OrderActivity"}
+
+        class _Dev:
+            def __init__(self) -> None:
+                self.raw = _Raw()
+
+            def click_point(self, _x: int, _y: int) -> bool:
+                self.raw.submitted = True
+                return True
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {
+                "viewer_section_markers": Selector("viewer_section_markers", texts=("选择观演人",)),
+                "viewer_checkbox": Selector("viewer_checkbox", resource_id="cn.damai:id/checkbox"),
+                "submit_order_button": Selector("submit_order_button", texts=("提交订单",)),
+                "payment_page_markers": Selector("payment_page_markers", texts=("立即支付",)),
+                "slider_markers": Selector("slider_markers", texts=("滑块",)),
+                "risk_markers": Selector("risk_markers", texts=("下单人数过多",)),
+                "seat_page_markers": Selector("seat_page_markers", texts=("选座",)),
+                "congestion_markers": Selector("congestion_markers", texts=("前方拥堵",)),
+            },
+        )
+        dev = _Dev()
+        drv = Driver(dev, selectors, logging.getLogger("test.submit_shield"), enable_ocr_fallback=False)
+        drv._sleep = clock.sleep
+        drv._monotonic = clock.now
+        cfg = make_cfg(quantity=1, viewers=["张三"])
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+
+        from core.errors import TakeoverRequired
+
+        with self.assertRaises(TakeoverRequired) as ctx:
+            flow._submit()
+        self.assertEqual(ctx.exception.reason, "slider")
+        self.assertLess(clock.now() - 100.0, 0.5)
+        self.assertEqual(dev.raw.app_current_calls, 1)
+
+    def test_wait_viewer_page_detects_container_activity_after_0_45s(self) -> None:
+        clock = _Clock(100.0)
+
+        class _Raw:
+            def __init__(self) -> None:
+                self.app_current_calls = 0
+
+            def dump_hierarchy(self, **_kwargs) -> str:
+                return ""
+
+            def app_current(self) -> dict[str, str]:
+                self.app_current_calls += 1
+                if clock.now() >= 100.45:
+                    return {"package": "cn.damai", "activity": "com.alibaba.wireless.security.open.middletier.fc.ui.ContainerActivity"}
+                return {"package": "cn.damai", "activity": ".SkuActivity"}
+
+        class _Dev:
+            def __init__(self) -> None:
+                self.raw = _Raw()
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {
+                "payment_page_markers": Selector("payment_page_markers", texts=("立即支付",)),
+                "slider_markers": Selector("slider_markers", texts=("滑块",)),
+                "congestion_markers": Selector("congestion_markers", texts=("前方拥堵",)),
+                "risk_markers": Selector("risk_markers", texts=("下单人数过多",)),
+                "viewer_section_markers": Selector("viewer_section_markers", texts=("选择观演人",)),
+                "confirm_button": Selector("confirm_button", texts=("确定",)),
+            },
+        )
+        dev = _Dev()
+        drv = Driver(dev, selectors, logging.getLogger("test.wait_shield"), enable_ocr_fallback=False)
+        drv._sleep = clock.sleep
+        drv._monotonic = clock.now
+        flow = Flow(drv, make_cfg(quantity=1, viewers=["张三"]), _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        res = flow._wait_viewer_page(timeout_s=2.5)
+        self.assertEqual(res, "slider")
+        self.assertLess(clock.now() - 100.0, 1.0)
+
+    def test_wait_human_slider_checks_app_current(self) -> None:
+        from core.takeover import wait_human
+
+        calls: list[dict] = []
+
+        class _Drv:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def has_marker(self, name: str, **kwargs) -> bool:
+                calls.append({"name": name, **kwargs})
+                self.n += 1
+                return self.n == 1
+
+        clock = _Clock(100.0)
+        ok = wait_human(_Drv(), "slider", _logger(), beep_enabled=False, poll_s=0.1, sleep_fn=clock.sleep, now_fn=clock.now)
+        self.assertTrue(ok)
+        self.assertTrue(all(c.get("check_app_current") is True for c in calls))
+
+    def test_select_price_fast_poll_after_session_switch_and_zero_dump_confirm(self) -> None:
+        clock = _Clock(100.0)
+        sleeps: list[float] = []
+
+        def _sleep(s: float) -> None:
+            sleeps.append(s)
+            clock.sleep(s)
+
+        sku_loading_xml = (
+            '<hierarchy>'
+            '<node package="cn.damai" text="场次" bounds="[40,300][200,340]"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/ll_perform_item" bounds="[40,360][300,440]" enabled="true"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/ll_perform_item" bounds="[320,360][580,440]" enabled="true"/>'
+            '<node package="cn.damai" text="票档" bounds="[40,500][200,540]"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/btn_buy_view" text="确定" bounds="[100,2000][900,2140]" enabled="true"/>'
+            '</hierarchy>'
+        )
+        sku_ready_xml = (
+            '<hierarchy>'
+            '<node package="cn.damai" text="场次" bounds="[40,300][200,340]"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/ll_perform_item" bounds="[40,360][300,440]" enabled="true"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/ll_perform_item" bounds="[320,360][580,440]" enabled="true"/>'
+            '<node package="cn.damai" text="票档" bounds="[40,500][200,540]"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/ll_perform_item" bounds="[40,560][300,640]" enabled="true"/>'
+            '<node package="cn.damai" resource-id="cn.damai:id/btn_buy_view" text="确定" bounds="[100,2000][900,2140]" enabled="true"/>'
+            '</hierarchy>'
+        )
+
+        class _Raw:
+            def __init__(self) -> None:
+                self.dumps = 0
+                self.price_dumps = 0
+
+            def dump_hierarchy(self, **_kwargs) -> str:
+                self.dumps += 1
+                self.price_dumps += 1
+                return sku_loading_xml if self.price_dumps == 1 else sku_ready_xml
+
+        class _Dev:
+            def __init__(self) -> None:
+                self.raw = _Raw()
+                self.clicks: list[tuple[int, int]] = []
+                self.frame_calls = 0
+
+            def click_point(self, x: int, y: int) -> bool:
+                self.clicks.append((x, y))
+                return True
+
+            def latest_rgb_frame(self):
+                self.frame_calls += 1
+                return np.zeros((10, 10, 3), dtype=np.uint8)
+
+        selectors = Selectors(
+            "damai",
+            Path("damai.yaml"),
+            {
+                "session_option": Selector("session_option", resource_id="cn.damai:id/ll_perform_item"),
+                "price_option": Selector("price_option", resource_id="cn.damai:id/ll_perform_item"),
+                "confirm_button": Selector("confirm_button", resource_id="cn.damai:id/btn_buy_view", texts=("确定",)),
+                "congestion_markers": Selector("congestion_markers", texts=("前方拥堵",)),
+                "seat_page_markers": Selector("seat_page_markers", texts=("选座",)),
+            },
+        )
+        dev = _Dev()
+        drv = Driver(dev, selectors, logging.getLogger("test.fast_sku"), enable_ocr_fallback=False)
+        drv._sleep = _sleep
+        drv._monotonic = clock.now
+
+        cfg = make_cfg(quantity=1, viewers=["张三"], fallback=True)
+        cfg = replace(cfg, target=replace(cfg.target, session_indices=[2], price_indices=[1]))
+        flow = Flow(drv, cfg, _logger(), sleep_fn=_sleep, now_fn=clock.now)
+        flow._session_switched_at = clock.now()
+
+        nxt = flow._select_price()
+        self.assertEqual(nxt, State.CONFIRM)
+        self.assertNotIn(0.4, sleeps)
+        dumps_before_confirm = dev.raw.dumps
+        nxt2 = flow._confirm()
+        self.assertEqual(nxt2, State.SELECT_VIEWER)
+        self.assertEqual(dev.raw.dumps, dumps_before_confirm)
+        self.assertEqual(dev.clicks[-1], (500, 2070))
+
+    def test_stuck_sku_retries_confirm_then_falls_back_to_next_price_and_never_blind_scrolls_on_timeout(self) -> None:
+        clock = _Clock(100.0)
+        from core.errors import TakeoverRequired
+
+        class _StuckThenBackupDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(quantity=1, viewer_count=1, available_prices={"680", "580"})
+                self.viewers = ["张三"]
+                self.page = "price"
+                self.confirm_attempts = 0
+                self.scrolled = 0
+
+            def click_by_name(self, name: str, timeout_ms: int = 500):
+                if name == "confirm_button" and self.page == "price":
+                    self.confirm_attempts += 1
+                    self.clicks.append(name)
+                    from core.driver import StepResult
+
+                    if self.confirm_attempts >= 1:
+                        self.page = "order"
+                    return StepResult(True, 5, "confirm")
+                return super().click_by_name(name, timeout_ms=timeout_ms)
+
+            def scroll_down(self, scale: float = 0.55) -> bool:
+                self.scrolled += 1
+                return True
+
+        drv = _StuckThenBackupDriver()
+        cfg = make_cfg(quantity=1, viewers=["张三"], prices=["680", "580"])
+        flow = Flow(drv, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        flow._active_price_text = "680"
+        state = flow._select_viewer()
+        self.assertEqual(state, State.CONFIRM)
+        state = flow._confirm()
+        self.assertEqual(state, State.SELECT_VIEWER)
+        state = flow._select_viewer()
+        self.assertEqual(state, State.SUBMIT)
+        self.assertEqual(drv.scrolled, 0)
+
+        class _TimeoutBlankDriver(FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(quantity=1, viewer_count=1)
+                self.viewers = ["张三"]
+                self.page = "blank"
+                self.scrolled = 0
+
+            def scroll_down(self, scale: float = 0.55) -> bool:
+                self.scrolled += 1
+                return True
+
+        drv_to = _TimeoutBlankDriver()
+        flow_to = Flow(drv_to, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now)
+        with self.assertRaises(TakeoverRequired) as ctx:
+            flow_to._select_viewer()
+        self.assertEqual(ctx.exception.reason, "viewer_confirm")
+        self.assertEqual(drv_to.scrolled, 0)
 
 
 if __name__ == "__main__":

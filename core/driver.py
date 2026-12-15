@@ -21,6 +21,16 @@ CLICK_TIMEOUT_MS = 500
 POLL_MS = 30
 PAYMENT_PACKAGES = frozenset({"com.eg.android.AlipayGphone", "com.tencent.mm", "com.unionpay"})
 PAYMENT_ACTIVITY_KEYWORDS = ("mspcontainer", "cashier", "alipay", "wxpay", "payactivity", "payment")
+SLIDER_ACTIVITY_KEYWORDS = (
+    "wireless.security.open.middletier.fc",
+    "middletier.fc.ui.containeractivity",
+    "captcha",
+    "baxia",
+    "sec.verify",
+    "verifyactivity",
+    "nocaptcha",
+    "slider",
+)
 
 
 @dataclass
@@ -435,6 +445,16 @@ class Driver:
                         return (bt[0] + bt[2]) // 2, (bt[1] + bt[3]) // 2, f"frame_text:{text}"
         return None
 
+    def snapshot_point_by_name(self, name: str) -> tuple[int, int] | None:
+        """在 frame() 上下文中从当前快照直接提取逻辑控件坐标（0 RPC）。"""
+        if self._frame_depth <= 0 or name not in self.selectors:
+            return None
+        selector = self.selectors.get(name)
+        hit = self._find_snapshot_point(resource_id=selector.resource_id, texts=selector.texts)
+        if hit is None:
+            return None
+        return hit[0], hit[1]
+
     def click_by_name(self, name: str, timeout_ms: int = CLICK_TIMEOUT_MS) -> StepResult:
         """点击 selectors 里的一个逻辑控件。
 
@@ -587,12 +607,12 @@ class Driver:
         return cur
 
     def has_marker(self, name: str, *, check_app_current: bool = False) -> bool:
-        """当前页是否出现某个标记集合里的任一文字（付款页同步识别支付宝/微信/收银台包名与 Activity）。"""
+        """当前页是否出现某个标记集合里的任一文字（付款页与安全盾 Activity 同步识别）。"""
         if self.page_contains_any(self.marker_texts(name)) is not None:
             return True
-        if name == "payment_page_markers":
+        if name in ("payment_page_markers", "slider_markers"):
             snap = self._get_frame_snapshot()
-            if snap is not None and (snap.packages & PAYMENT_PACKAGES):
+            if name == "payment_page_markers" and snap is not None and (snap.packages & PAYMENT_PACKAGES):
                 return True
             if (
                 check_app_current
@@ -602,7 +622,10 @@ class Driver:
                 cur = self._get_app_current()
                 pkg = str(cur.get("package") or "")
                 act = str(cur.get("activity") or "").lower()
-                if pkg in PAYMENT_PACKAGES or any(kw in act for kw in PAYMENT_ACTIVITY_KEYWORDS):
+                if name == "payment_page_markers":
+                    if pkg in PAYMENT_PACKAGES or any(kw in act for kw in PAYMENT_ACTIVITY_KEYWORDS):
+                        return True
+                elif any(kw in act for kw in SLIDER_ACTIVITY_KEYWORDS):
                     return True
         return False
 

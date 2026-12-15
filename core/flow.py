@@ -52,12 +52,33 @@ def _exists_selectable(driver, text: str) -> bool:
         return bool(driver.exists_text(text, require_enabled=True))
     except TypeError:
         return bool(driver.exists_text(text))
+
+
+def _has_marker(driver, name: str, *, check_app_current: bool = False) -> bool:
+    """兼容 FakeDriver 的 has_marker(check_app_current=...) 调用。"""
+    if check_app_current:
+        try:
+            return bool(driver.has_marker(name, check_app_current=True))
+        except TypeError:
+            pass
+    return bool(driver.has_marker(name))
+
+
 MAX_SESSION_RETRY = 5
 BUY_WAIT_S = 1.2
 MAX_VIEWER_SCROLL = 3
 FRAME_GATE_MAX_S = 0.22
 FRAME_GATE_DIFF = 0.015
 VIEWER_SECTION_GRACE_S = 0.35
+PRICE_REFRESH_WAIT_S = 0.45
+PRICE_POLL_S = 0.04
+PRICE_SELECT_SETTLE_MAX_S = 0.05
+VIEWER_WAIT_TIMEOUT_S = 2.5
+VIEWER_WAIT_LOADING_MAX_S = 5.0
+VIEWER_APP_CHECK_AFTER_S = 0.45
+VIEWER_APP_CHECK_INTERVAL_S = 0.3
+MAX_CONFIRM_RECOVERY = 2
+LOADING_TEXT_HINTS = ("加载中", "努力加载", "排队中", "正在排队", "正在加载", "请稍候", "请求中")
 SUBMIT_SETTLE_S = 3.2
 RISK_LIMIT = 3
 
@@ -135,8 +156,95 @@ class Flow:
         self._risk_seen: set[str] = set()
         self.retry_interval_ms = effective_retry_ms(cfg)
         self._cached_buy_point: tuple[int, int] | None = None
-        self._last_confirm_frame: object | None = None
         self._point_cache: dict[str, tuple[int, int]] = self._load_point_cache()
+        self._reset_drop_state()
+
+    def _reset_drop_state(self) -> None:
+        self._last_confirm_frame: object | None = None
+        self._pending_confirm_point: tuple[int, int] | None = None
+        self._last_price_click_rgb: object | None = None
+        self._session_switched_at: float | None = None
+        self._session_switched_rgb: object | None = None
+        self._active_session_index: int | None = None
+        self._tried_session_indices: set[int] = set()
+        self._active_price_index: int | None = None
+        self._failed_price_indices: set[int] = set()
+        self._active_price_text: str | None = None
+        self._failed_prices: set[str] = set()
+        self._confirm_recovery_attempts: int = 0
+        self._confirm_retried_keys: set[str] = set()
+
+    def _snapshot_point(self, name: str) -> tuple[int, int] | None:
+        fn = getattr(self.driver, "snapshot_point_by_name", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(name)
+        except Exception:
+            return None
+
+    def _wait_frame_change(self, before_rgb, max_s: float, *, step_s: float = 0.015) -> bool:
+        if before_rgb is None or max_s <= 0:
+            return False
+        from core.pixel_probe import frame_diff_ratio
+
+        deadline = self._now() + max_s
+        while self._now() < deadline:
+            cur_rgb = self._capture_live_rgb()
+            if cur_rgb is not None and frame_diff_ratio(before_rgb, cur_rgb) >= FRAME_GATE_DIFF:
+                return True
+            self._sleep(min(step_s, max(0.0, deadline - self._now())))
+        return False
+
+    def _wait_session_price_refresh_step(self) -> bool:
+        """切场次后在 PRICE_REFRESH_WAIT_S 窗口内走本地轻量等待，替代 400ms 死等。"""
+        if self._session_switched_at is None:
+            return False
+        if (self._now() - self._session_switched_at) >= PRICE_REFRESH_WAIT_S:
+            return False
+        if self._session_switched_rgb is not None:
+            if self._wait_frame_change(self._session_switched_rgb, PRICE_POLL_S):
+                self._session_switched_rgb = self._capture_live_rgb()
+            return True
+        self._sleep(PRICE_POLL_S)
+        return True
+
+    def _capture_confirm_hint_in_frame(self) -> tuple[int, int] | None:
+        if self.hooks.profile != "standard" or self.cfg.seat.mode != "no_seat":
+            return None
+        if self.cfg.target.quantity != 1:
+            return None
+        return self._snapshot_point("confirm_button")
+
+    def _current_price_key(self) -> str:
+        if self._active_price_index is not None:
+            return f"idx:{self._active_price_index}"
+        if self._active_price_text:
+            return f"txt:{self._active_price_text}"
+        return "unknown"
+
+    def _mark_current_price_failed(self) -> None:
+        if self._active_price_index is not None:
+            self._failed_price_indices.add(self._active_price_index)
+        if self._active_price_text:
+            self._failed_prices.add(self._active_price_text)
+
+    def _has_untried_backup(self) -> bool:
+        price_indices = list(getattr(self.cfg.target, "price_indices", []) or [])
+        if price_indices:
+            if any(idx not in self._failed_price_indices for idx in price_indices):
+                return True
+        else:
+            prices = [p for p in self.cfg.target.prices if p]
+            if any(p not in self._failed_prices for p in prices):
+                return True
+        if self.cfg.target.fallback:
+            session_indices = list(getattr(self.cfg.target, "session_indices", []) or [])
+            if session_indices and any(idx not in self._tried_session_indices for idx in session_indices):
+                return True
+            if len(self._session_candidates()) > 1:
+                return True
+        return False
 
     def _point_cache_path(self) -> Path:
         base = os.environ.get("TICKETBOT_LOG_DIR", "").strip()
@@ -386,6 +494,7 @@ class Flow:
     def _buying(self) -> State:
         start = time.perf_counter()
         self._enter(State.BUYING)
+        self._reset_drop_state()
         deadline = self._now() + float(self.cfg.strategy.retry_timeout_s)
         interval = self._retry_interval_s()
         attempt = 0
@@ -477,6 +586,7 @@ class Flow:
             if did_click:
                 wait_start = self._now()
                 ready_at = wait_start + BUY_WAIT_S
+                last_app_check = wait_start
                 while next_state is None and self._now() < ready_at:
                     if before_rgb is not None and (self._now() - wait_start) < FRAME_GATE_MAX_S:
                         cur_rgb = self._capture_live_rgb()
@@ -487,7 +597,18 @@ class Flow:
                                 self._sleep(0.015)
                                 continue
                             before_rgb = None
-                    next_state = self._classify_after_buy()
+                    now_s = self._now()
+                    check_app = False
+                    if (now_s - wait_start) >= VIEWER_APP_CHECK_AFTER_S and (now_s - last_app_check) >= VIEWER_APP_CHECK_INTERVAL_S:
+                        check_app = True
+                        last_app_check = now_s
+                    if check_app:
+                        try:
+                            next_state = self._classify_after_buy(check_app_current=True)
+                        except TypeError:
+                            next_state = self._classify_after_buy()
+                    else:
+                        next_state = self._classify_after_buy()
                     if next_state is not None:
                         break
                     if self._handle_congestion():
@@ -517,12 +638,12 @@ class Flow:
 
             self._sleep(interval)
 
-    def _classify_after_buy(self) -> State | None:
+    def _classify_after_buy(self, *, check_app_current: bool = False) -> State | None:
         """点击购票后判断进入了哪一页。"""
         with _driver_frame(self.driver, allow_rpc_fallback=False):
-            if self.driver.has_marker("payment_page_markers"):
+            if _has_marker(self.driver, "payment_page_markers", check_app_current=check_app_current):
                 return State.SUCCESS
-            if self.driver.has_marker("slider_markers"):
+            if _has_marker(self.driver, "slider_markers", check_app_current=check_app_current):
                 self._takeover("slider", "点击购票后出现滑块验证")
             if self.driver.has_marker("seat_page_markers"):
                 self._takeover("seat", "点击购票后直接进入选座页")
@@ -585,20 +706,28 @@ class Flow:
         click_pt_fn = getattr(self.driver, "click_point", None)
         session_indices = list(getattr(self.cfg.target, "session_indices", []) or [])
         if session_indices:
-            for _ in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
-                with _driver_frame(self.driver):
+            for attempt in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
+                before_rgb = self._capture_live_rgb()
+                with _driver_frame(self.driver, reuse_fresh_s=0.35 if attempt == 0 else 0.0):
                     ok, tag = self._try_select_by_index("session", session_indices)
                     if ok:
+                        self._session_switched_at = self._now()
+                        self._session_switched_rgb = before_rgb
+                        if tag.startswith("#") and tag[1:].isdigit():
+                            idx_val = int(tag[1:])
+                            self._active_session_index = idx_val
+                            self._tried_session_indices.add(idx_val)
                         self.logger.info("已按序号选场次：%s（零OCR）", tag)
                         self._record(State.SELECT_SESSION, start, True, f"session={tag}")
                         return State.SELECT_PRICE
                     self._handle_congestion()
                 self._sleep(interval)
 
-        for session in self._session_candidates():
+        for session_pos, session in enumerate(self._session_candidates()):
             for try_index in range(MAX_SESSION_RETRY if not self.cfg.target.fallback else 2):
                 cached_pt = self._point_cache.get(self._point_cache_key("session", session)) if try_index == 0 else None
-                with _driver_frame(self.driver):
+                before_rgb = self._capture_live_rgb()
+                with _driver_frame(self.driver, reuse_fresh_s=0.35 if (session_pos == 0 and try_index == 0) else 0.0):
                     self._check_risk()
                     if self.driver.marker_hit("congestion_markers"):
                         congestion = True
@@ -609,6 +738,8 @@ class Flow:
                     if selectable:
                         result = self.driver.click_text(session, timeout_ms=500)
                         if result.ok:
+                            self._session_switched_at = self._now()
+                            self._session_switched_rgb = before_rgb
                             self.logger.info("已选场次：%s", session)
                             self._record(State.SELECT_SESSION, start, True, f"session={session}")
                             return State.SELECT_PRICE
@@ -621,6 +752,8 @@ class Flow:
                             if result.ok:
                                 self._remember_ocr_point("session", session)
                         if result.ok:
+                            self._session_switched_at = self._now()
+                            self._session_switched_rgb = before_rgb
                             self.logger.info("已选场次：%s", session)
                             self._record(State.SELECT_SESSION, start, True, f"session={session}")
                             return State.SELECT_PRICE
@@ -657,15 +790,48 @@ class Flow:
         click_pt_fn = getattr(self.driver, "click_point", None)
         price_indices = list(getattr(self.cfg.target, "price_indices", []) or [])
         if price_indices:
-            for attempt in range(rounds):
-                with _driver_frame(self.driver):
-                    ok, tag = self._try_select_by_index("price", price_indices)
-                    if ok:
-                        self.logger.info("已按序号选票档：%s（零OCR）", tag)
-                        self._record(State.SELECT_PRICE, start, True, f"price={tag}")
-                        return self._after_price_selected()
-                    self._handle_congestion()
-                self._sleep(interval)
+            session_indices = list(getattr(self.cfg.target, "session_indices", []) or [])
+            while True:
+                avail_price_indices = [idx for idx in price_indices if idx not in self._failed_price_indices]
+                if avail_price_indices:
+                    attempt = 0
+                    while attempt < rounds:
+                        price_before_rgb = self._capture_live_rgb()
+                        with _driver_frame(self.driver):
+                            confirm_hint = self._capture_confirm_hint_in_frame()
+                            ok, tag = self._try_select_by_index("price", avail_price_indices)
+                            if ok:
+                                self._active_price_index = int(tag[1:]) if (tag.startswith("#") and tag[1:].isdigit()) else None
+                                self._active_price_text = None
+                                self._pending_confirm_point = confirm_hint
+                                self._last_price_click_rgb = price_before_rgb
+                                self.logger.info("已按序号选票档：%s（零OCR）", tag)
+                                self._record(State.SELECT_PRICE, start, True, f"price={tag}")
+                                return self._after_price_selected()
+                            self._handle_congestion()
+                        if self._wait_session_price_refresh_step():
+                            continue
+                        attempt += 1
+                        if attempt < rounds:
+                            self._sleep(interval)
+                if self.cfg.target.fallback and session_indices:
+                    next_s_indices = [idx for idx in session_indices if idx not in self._tried_session_indices]
+                    if next_s_indices:
+                        before_rgb = self._capture_live_rgb()
+                        with _driver_frame(self.driver):
+                            switched, s_tag = self._try_select_by_index("session", next_s_indices)
+                        if switched:
+                            if s_tag.startswith("#") and s_tag[1:].isdigit():
+                                idx_val = int(s_tag[1:])
+                                self._active_session_index = idx_val
+                                self._tried_session_indices.add(idx_val)
+                            self._failed_price_indices.clear()
+                            self._confirm_retried_keys.clear()
+                            self._session_switched_at = self._now()
+                            self._session_switched_rgb = before_rgb
+                            self.logger.info("当前场次票档不可用，已切换下一场次序号：%s", s_tag)
+                            continue
+                break
             self._record(State.SELECT_PRICE, start, False, f"price_indices={price_indices}")
             raise SoldOutError("所有候选票档序号均不可用（售罄/置灰）")
         for attempt in range(rounds):
@@ -673,55 +839,75 @@ class Flow:
                 self.logger.warning("票档全部不可用，第 %d 次重试选票档", attempt + 1)
             for session_index, session in enumerate(sessions):
                 for price in prices:
+                    if price in self._failed_prices:
+                        continue
                     tried += 1
                     if attempt > 0:
                         self._forget_point("price", price)
                     cached_pt = self._point_cache.get(self._point_cache_key("price", price)) if attempt == 0 else None
                     if cached_pt is not None and callable(click_pt_fn):
+                        self._pending_confirm_point = None
+                        self._last_price_click_rgb = self._capture_live_rgb()
                         result = click_pt_fn(*cached_pt, label=f"cached_price:{price}")
                         if result.ok:
+                            self._active_price_text = price
+                            self._active_price_index = None
                             self.logger.info("已选票档：%s", price)
                             self._record(State.SELECT_PRICE, start, True, f"price={price}")
                             return self._after_price_selected()
                         self._forget_point("price", price)
-                    with _driver_frame(self.driver):
-                        self._check_risk()
-                        if self.driver.marker_hit("congestion_markers"):
-                            congestion = True
-                        else:
-                            congestion = False
-                            selectable = _exists_selectable(self.driver, price)
-                        in_sku_page = selectable or self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
-                        sold_out_page = (not selectable) and (not in_sku_page) and self.driver.has_marker("sold_out_markers")
-                        if sold_out_page:
-                            self.logger.warning("票档「%s」售罄", price)
-                            continue
-                        if selectable:
-                            result = self.driver.click_text(price, timeout_ms=500)
-                            if result.ok:
-                                self.logger.info("已选票档：%s", price)
-                                self._record(State.SELECT_PRICE, start, True, f"price={price}")
-                                return self._after_price_selected()
-                            self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
-                        elif in_sku_page:
-                            if cached_pt is not None and callable(click_pt_fn):
-                                result = click_pt_fn(*cached_pt, label=f"cached_price:{price}")
+                    while True:
+                        price_before_rgb = self._capture_live_rgb()
+                        with _driver_frame(self.driver):
+                            self._check_risk()
+                            confirm_hint = self._capture_confirm_hint_in_frame()
+                            if self.driver.marker_hit("congestion_markers"):
+                                congestion = True
                             else:
-                                result = self.driver.click_text(price, timeout_ms=0)
+                                congestion = False
+                                selectable = _exists_selectable(self.driver, price)
+                            in_sku_page = selectable or self.driver.exists_by_name("price_option") or self.driver.exists_by_name("confirm_button")
+                            sold_out_page = (not selectable) and (not in_sku_page) and self.driver.has_marker("sold_out_markers")
+                            if sold_out_page:
+                                self.logger.warning("票档「%s」售罄", price)
+                                break
+                            if selectable:
+                                result = self.driver.click_text(price, timeout_ms=500)
                                 if result.ok:
-                                    self._remember_ocr_point("price", price)
-                            if result.ok:
-                                self.logger.info("已选票档：%s", price)
-                                self._record(State.SELECT_PRICE, start, True, f"price={price}")
-                                return self._after_price_selected()
-                            self._forget_point("price", price)
-                            self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
-                        else:
-                            self.logger.warning("票档「%s」不存在或不可选", price)
-                    if congestion:
-                        self._handle_congestion()
-                        continue
-                    self._sleep(interval)
+                                    self._active_price_text = price
+                                    self._active_price_index = None
+                                    self._pending_confirm_point = confirm_hint
+                                    self._last_price_click_rgb = price_before_rgb
+                                    self.logger.info("已选票档：%s", price)
+                                    self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                                    return self._after_price_selected()
+                                self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
+                            elif in_sku_page:
+                                if cached_pt is not None and callable(click_pt_fn):
+                                    result = click_pt_fn(*cached_pt, label=f"cached_price:{price}")
+                                else:
+                                    result = self.driver.click_text(price, timeout_ms=0)
+                                    if result.ok:
+                                        self._remember_ocr_point("price", price)
+                                if result.ok:
+                                    self._active_price_text = price
+                                    self._active_price_index = None
+                                    self._pending_confirm_point = confirm_hint
+                                    self._last_price_click_rgb = price_before_rgb
+                                    self.logger.info("已选票档：%s", price)
+                                    self._record(State.SELECT_PRICE, start, True, f"price={price}")
+                                    return self._after_price_selected()
+                                self._forget_point("price", price)
+                                self.logger.warning("票档「%s」点击失败（%s）", price, result.detail)
+                            else:
+                                self.logger.warning("票档「%s」不存在或不可选", price)
+                        if congestion:
+                            self._handle_congestion()
+                            break
+                        if self._wait_session_price_refresh_step():
+                            continue
+                        self._sleep(interval)
+                        break
                 # 当前场次组合试满，fallback 时回退重挑下一场次
                 if self.cfg.target.fallback and session_index < len(sessions) - 1:
                     next_session = sessions[session_index + 1]
@@ -736,9 +922,15 @@ class Flow:
                         self._sleep(0.3)
                     except Exception:
                         pass
+                    before_rgb = self._capture_live_rgb()
                     try:
                         switch_res = self.driver.click_text(next_session, timeout_ms=500)
-                        if not switch_res.ok:
+                        if switch_res.ok:
+                            self._failed_prices.clear()
+                            self._confirm_retried_keys.clear()
+                            self._session_switched_at = self._now()
+                            self._session_switched_rgb = before_rgb
+                        else:
                             self.logger.warning("切换场次「%s」失败（%s）", next_session, switch_res.detail)
                     except Exception as exc:
                         self.logger.warning("切换场次「%s」异常：%s", next_session, exc)
@@ -746,10 +938,14 @@ class Flow:
         raise SoldOutError("所有场次×票档组合均不可用（售罄/置灰）")
 
     def _after_price_selected(self) -> State:
-        """票档选完后的钩子分支：seat_first 平台会先到选座页。
-
-        seat_first 时人工选完座位并点到订单页，wait_human 返回后从 SELECT_VIEWER 继续（不是直接 SUCCESS）。
-        """
+        """票档选完后的钩子分支：standard+no_seat 且已有同帧确认坐标时跳过冗余 dump。"""
+        if (
+            self.hooks.profile == "standard"
+            and self.cfg.seat.mode == "no_seat"
+            and self._pending_confirm_point is not None
+        ):
+            self._wait_frame_change(self._last_price_click_rgb, PRICE_SELECT_SETTLE_MAX_S)
+            return State.CONFIRM
         with _driver_frame(self.driver):
             seat_marker = self.hooks.after_price_selected(self.driver)
         if seat_marker == "seat":
@@ -783,9 +979,16 @@ class Flow:
                         f"数量 + 按钮点不动（第 {index + 1}/{quantity - 1} 次，{result.detail}），请人工把数量改成 {quantity}",
                     )
                 self._sleep(0.05)
+        pending_pt = self._pending_confirm_point
+        self._pending_confirm_point = None
+        self._last_price_click_rgb = None
         self._last_confirm_frame = self._capture_live_rgb()
-        with _driver_frame(self.driver, reuse_fresh_s=0.35):
-            result = self.driver.click_by_name("confirm_button", timeout_ms=600)
+        result = None
+        if quantity == 1 and pending_pt is not None and callable(getattr(self.driver, "click_point", None)):
+            result = self.driver.click_point(*pending_pt, label="sku_snapshot_confirm")
+        if result is None or not result.ok:
+            with _driver_frame(self.driver, reuse_fresh_s=0.35):
+                result = self.driver.click_by_name("confirm_button", timeout_ms=600)
         if not result.ok:
             try:
                 path = self.driver.screenshot("confirm_failed")
@@ -815,18 +1018,27 @@ class Flow:
     # ------------------------------------------------------------ 观演人
     def _wait_viewer_page(
         self,
-        timeout_s: float = 2.5,
+        timeout_s: float = VIEWER_WAIT_TIMEOUT_S,
         stats: dict[str, object] | None = None,
+        *,
+        loading_max_s: float | None = None,
     ) -> str | None:
-        """等待确认订单页渲染出观演人区或提交按钮（避免刚点确定就误判找不到观演人）。"""
+        """等待确认订单页渲染出观演人区或提交按钮（兼顾安全盾秒识别与高并发加载延长）。"""
         started = self._now()
         deadline = started + timeout_s
+        max_loading_s = loading_max_s if loading_max_s is not None else (
+            VIEWER_WAIT_LOADING_MAX_S if timeout_s >= VIEWER_WAIT_TIMEOUT_S else timeout_s
+        )
+        extended = False
+        ever_left_sku = False
+        saw_loading = False
         before_rgb = self._last_confirm_frame
         self._last_confirm_frame = None
         rounds = 0
         gate_loops = 0
         snap_none = 0
         section_seen_at: float | None = None
+        last_app_check = started
         exit_reason = "timeout"
         try:
             while True:
@@ -843,40 +1055,54 @@ class Flow:
                 rounds += 1
                 congestion_text = None
                 empty_frame = False
+                now_s = self._now()
+                check_app = False
+                if (now_s - started) >= VIEWER_APP_CHECK_AFTER_S and (now_s - last_app_check) >= VIEWER_APP_CHECK_INTERVAL_S:
+                    check_app = True
+                    last_app_check = now_s
                 with _driver_frame(self.driver, allow_rpc_fallback=False):
-                    if self.driver.has_marker("payment_page_markers"):
+                    if _has_marker(self.driver, "payment_page_markers", check_app_current=check_app):
                         exit_reason = "payment"
                         return "payment"
+                    if _has_marker(self.driver, "slider_markers", check_app_current=check_app):
+                        exit_reason = "slider"
+                        return "slider"
                     if getattr(self.driver, "last_frame_empty", False):
                         snap_none += 1
                         empty_frame = True
+                        saw_loading = True
                     else:
-                        if self.driver.has_marker("slider_markers"):
-                            exit_reason = "slider"
-                            return "slider"
+                        if self.driver.has_marker("seat_page_markers"):
+                            exit_reason = "seat"
+                            return "seat"
                         congestion_text = self.driver.marker_hit("congestion_markers")
                         if not congestion_text:
-                            if self.driver.marker_hit("risk_markers"):
-                                exit_reason = "risk"
-                                return None
+                            risk_hit = self.driver.marker_hit("risk_markers")
+                            if risk_hit:
+                                exit_reason = f"risk:{risk_hit}"
+                                return f"risk:{risk_hit}"
                             if self.driver.selected_viewer_count() is not None:
                                 exit_reason = "checkbox"
                                 return None
                             if any(self.driver.exists_text(n) for n in self.cfg.viewers if n):
                                 exit_reason = "viewer_name"
                                 return None
-                            if self.driver.has_marker("viewer_section_markers"):
-                                now_s = self._now()
+                            if self.driver.has_marker("viewer_section_markers") or self.driver.exists_by_name("submit_order_button"):
                                 if section_seen_at is None:
                                     section_seen_at = now_s
                                 elif (now_s - section_seen_at) >= VIEWER_SECTION_GRACE_S:
                                     exit_reason = "section_grace"
                                     return None
+                            if self.driver.page_contains_any(list(LOADING_TEXT_HINTS)) is not None:
+                                saw_loading = True
+                            has_confirm = self.driver.exists_by_name("confirm_button")
+                            if not has_confirm:
+                                ever_left_sku = True
                             # 若超过 0.6s 仍停在选票页（confirm_button 还在），说明点确定未跳转，清缓存并快速退出避免白等 2.5s
                             if (
                                 section_seen_at is None
-                                and (self._now() - started) >= 0.6
-                                and self.driver.exists_by_name("confirm_button")
+                                and (now_s - started) >= 0.6
+                                and has_confirm
                             ):
                                 for s in self.cfg.target.sessions:
                                     self._forget_point("session", s)
@@ -891,7 +1117,14 @@ class Flow:
                     deadline = max(deadline, started + 1.5)
                     continue
                 if self._now() >= deadline:
-                    return None
+                    if not extended and max_loading_s > timeout_s and (ever_left_sku or saw_loading):
+                        extended = True
+                        deadline = started + max_loading_s
+                        self.logger.info("确认订单页仍在加载/排队，延长等待至 %.1fs", max_loading_s)
+                        self._sleep(0.04)
+                        continue
+                    exit_reason = "timeout"
+                    return "timeout"
                 self._sleep(0.04)
         finally:
             if stats is not None:
@@ -903,6 +1136,59 @@ class Flow:
                         "reason": exit_reason,
                     }
                 )
+
+    def _recover_stuck_sku(self, start: float, log_fn: Callable[..., None]) -> State:
+        """点确定后仍停在选票页时的分级恢复：补点确定 → 切备选票档/场次 → 转人工。"""
+        self._confirm_recovery_attempts += 1
+        key = self._current_price_key()
+        price_available = True
+        with _driver_frame(self.driver, reuse_fresh_s=0.35):
+            self._check_risk()
+            if _has_marker(self.driver, "slider_markers", check_app_current=True):
+                log_fn(note="stuck_sku->slider")
+                self._takeover("slider", "确认后出现滑块验证")
+            if self._active_price_index is not None:
+                list_fn = getattr(self.driver, "list_option_boxes", None)
+                if callable(list_fn):
+                    boxes = {b.index: b for b in list_fn("price")}
+                    box = boxes.get(self._active_price_index)
+                    if box is None or not box.enabled:
+                        price_available = False
+                    else:
+                        rgb = self._capture_live_rgb()
+                        if rgb is not None:
+                            from core.pixel_probe import is_sku_card_available
+
+                            disp_fn = getattr(getattr(self.driver, "device", None), "display_size", None)
+                            disp = disp_fn() if callable(disp_fn) else None
+                            if is_sku_card_available(rgb, box.bounds_tuple, screen_size=disp) is False:
+                                price_available = False
+            elif self._active_price_text:
+                if not _exists_selectable(self.driver, self._active_price_text):
+                    price_available = False
+
+        if self._confirm_recovery_attempts <= MAX_CONFIRM_RECOVERY:
+            if price_available and key not in self._confirm_retried_keys:
+                self._confirm_retried_keys.add(key)
+                self.logger.warning("点击确定后仍停留在选票页，遵守节流补点一次确定（%s）", key)
+                self._sleep(self._retry_interval_s())
+                log_fn(note="stuck_sku->retry_confirm")
+                return State.CONFIRM
+            self._mark_current_price_failed()
+            if self._has_untried_backup():
+                self.logger.warning("当前票档「%s」不可用或补点失败，自动切回选票档重试备选项", key)
+                self._sleep(self._retry_interval_s())
+                log_fn(note="stuck_sku->fallback_price")
+                return State.SELECT_PRICE
+
+        log_fn(note="early=stuck_sku")
+        try:
+            self.driver.screenshot("stuck_sku")
+        except Exception:
+            pass
+        self._record(State.SELECT_VIEWER, start, False, "stuck_sku")
+        self._takeover("viewer_confirm", "点击确定后仍停留在选票页（可能该票档已售罄/缺货），请人工确认")
+        return State.SELECT_VIEWER  # pragma: no cover
 
     def _select_viewer(self) -> State:
         start = time.perf_counter()
@@ -943,10 +1229,37 @@ class Flow:
         if early == "slider":
             _log_viewer_timing(note="early=slider")
             self._takeover("slider", "确认后出现验证")
+        if early == "seat":
+            _log_viewer_timing(note="early=seat")
+            self._handle_seat_page()
+            return State.SELECT_VIEWER
+        if isinstance(early, str) and early.startswith("risk:"):
+            hit = early.split(":", 1)[1]
+            count_risk = self.bump_risk(hit)
+            _log_viewer_timing(note=f"early=risk:{hit}")
+            if count_risk >= self.risk_limit:
+                self._record(State.SELECT_VIEWER, start, False, "risk_stop")
+                raise RiskControlError("风控保护停机：进入观演人页命中风控提示 3 次", count_risk)
+            self._record(State.SELECT_VIEWER, start, False, f"risk:{hit}")
+            self._takeover("viewer_confirm", f"进入观演人页时命中风控提示「{hit}」，请人工确认")
         if early == "stuck_sku":
-            _log_viewer_timing(note="early=stuck_sku")
-            self._record(State.SELECT_VIEWER, start, False, "stuck_sku")
-            self._takeover("viewer_confirm", "点击确定后仍停留在选票页（可能该票档已售罄/缺货），请人工确认")
+            return self._recover_stuck_sku(start, _log_viewer_timing)
+        if early == "timeout":
+            cur_info = {}
+            get_cur = getattr(self.driver, "_get_app_current", None)
+            if callable(get_cur):
+                try:
+                    cur_info = get_cur() or {}
+                except Exception:
+                    cur_info = {}
+            self.logger.warning("等待确认订单页超时（current=%s），严禁盲滚，转人工确认", cur_info)
+            try:
+                self.driver.screenshot("viewer_wait_timeout")
+            except Exception:
+                pass
+            _log_viewer_timing(note="early=timeout")
+            self._record(State.SELECT_VIEWER, start, False, "viewer_wait_timeout")
+            self._takeover("viewer_confirm", "等待确认订单页超时，未检测到观演人区域，请人工确认当前页面")
 
         # 若平台已默认勾选且人数正好匹配，直接提交，避免重复点击反而取消勾选；合并单帧减少 RPC
         seen: set[str] = set()
@@ -1121,7 +1434,7 @@ class Flow:
                 if is_payment:
                     self._record(State.SUBMIT, start, True, "payment_page")
                     return State.SUCCESS
-                if self.driver.has_marker("slider_markers"):
+                if _has_marker(self.driver, "slider_markers", check_app_current=True):
                     self._record(State.SUBMIT, start, False, "slider")
                     self._takeover("slider", "提交后出现滑块验证")
                 hit = self.driver.marker_hit("risk_markers")

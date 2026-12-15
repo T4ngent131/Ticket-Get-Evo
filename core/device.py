@@ -314,7 +314,26 @@ class Device:
             raise DeviceError(f"按返回键失败（{exc}）") from exc
 
     def pull_to_refresh(self) -> bool:
-        """在当前页下拉刷新，失败返回 False。"""
+        """在当前页下拉刷新，优先走 scrcpy 极速滑动，失败降级 raw.swipe_ext。"""
+        if self._screen_stream is not None and self._screen_stream.is_control_ready():
+            try:
+                disp = self.display_size()
+                if disp is not None:
+                    cx = disp[0] // 2
+                    y1 = int(disp[1] * 0.28)
+                    y2 = int(disp[1] * 0.72)
+                    if self._screen_stream.swipe(
+                        cx,
+                        y1,
+                        cx,
+                        y2,
+                        screen_size=disp,
+                        steps=10,
+                        duration_s=0.16,
+                    ):
+                        return True
+            except Exception:
+                pass
         try:
             self.raw.swipe_ext("down", scale=0.6)
             return True
