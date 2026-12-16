@@ -164,6 +164,7 @@ class Driver:
         self._frame_tried = False
         self._frame_allow_rpc_fallback = True
         self.last_frame_empty = False
+        self.last_dump_ms: int = 0
         self._last_snapshot: PageSnapshot | None = None
         self._frame_app_current: dict[str, Any] | None = None
         self._frame_app_current_tried = False
@@ -212,20 +213,24 @@ class Driver:
         self._frame_app_current_tried = False
 
     def _dump_hierarchy_fast(self) -> str | None:
+        t0 = time.perf_counter()
         try:
-            return self.d.dump_hierarchy(compressed=True, root_in_active=True, max_depth=30)
-        except TypeError:
             try:
-                return self.d.dump_hierarchy(compressed=True)
+                return self.d.dump_hierarchy(compressed=True, root_in_active=True, max_depth=30)
             except TypeError:
                 try:
-                    return self.d.dump_hierarchy()
+                    return self.d.dump_hierarchy(compressed=True)
+                except TypeError:
+                    try:
+                        return self.d.dump_hierarchy()
+                    except Exception:
+                        return None
                 except Exception:
                     return None
             except Exception:
                 return None
-        except Exception:
-            return None
+        finally:
+            self.last_dump_ms = int((time.perf_counter() - t0) * 1000)
 
     def _suppress_rpc_fallback(self) -> bool:
         """在严格快照帧内（allow_rpc_fallback=False）若本次抓树为空，禁止退化成逐条远程 RPC。"""

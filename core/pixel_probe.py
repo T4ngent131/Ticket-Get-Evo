@@ -171,7 +171,10 @@ def match_template_roi(
         y2 = max(0, min(fh, int(round(fh * ry2))))
     if (x2 - x1) < tw or (y2 - y1) < th:
         return None
-    import cv2
+    try:
+        import cv2
+    except ImportError:
+        return None
 
     region = arr[y1:y2, x1:x2, :3]
     res = cv2.matchTemplate(region, tmpl[:, :, :3], cv2.TM_CCOEFF_NORMED)

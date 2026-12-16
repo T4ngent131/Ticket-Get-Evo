@@ -128,6 +128,22 @@ def run_precheck(
     detail_check = f"{cfg.platform_info.display_name}停在目标演出详情页"
     if any(keyword in text for text in texts):
         box.add(detail_check, PASS, f"关键字「{keyword}」已出现")
+    elif cfg.platform == "damai" and getattr(cfg.show, "item_id", ""):
+        pulled = False
+        try:
+            from core.web_lookup import open_damai_item_on_device, wait_damai_detail_ready
+
+            serial = getattr(device, "serial", "")
+            if open_damai_item_on_device(cfg.show.item_id, serial):
+                wait_damai_detail_ready(serial, timeout_s=4.0)
+                texts = device.current_texts()
+                pulled = any(keyword in text for text in texts)
+        except Exception as exc:
+            logger.warning("自动拉回详情页失败：%s", exc)
+        if pulled:
+            box.add(detail_check, PASS, f"已自动拉回目标演出详情页（关键字「{keyword}」已出现）")
+        else:
+            box.add(detail_check, FAIL, f"当前页未出现关键字「{keyword}」；请手动打开目标演出详情页再跑")
     else:
         box.add(detail_check, FAIL, f"当前页未出现关键字「{keyword}」；请手动打开目标演出详情页再跑")
 
@@ -141,21 +157,30 @@ def run_precheck(
     else:
         box.add("观演人配置一致", FAIL, "观演人数量与购票数量不一致（ConfigLoader 应已拦截，请检查配置）")
 
-    # 5 场次/票档文字可见（找不到只 WARN）
-    session_hits = [s for s in cfg.target.sessions if any(s in t for t in texts)]
-    price_hits = [p for p in cfg.target.prices if any(p in t for t in texts)]
-    if session_hits or price_hits:
+    # 5 场次/票档文字可见（找不到只 WARN；零 OCR 序号模式直接 PASS）
+    session_indices = list(getattr(cfg.target, "session_indices", []) or [])
+    price_indices = list(getattr(cfg.target, "price_indices", []) or [])
+    if session_indices or price_indices:
         box.add(
-            "场次/票档文字可见",
+            "场次/票档配置",
             PASS,
-            f"场次命中 {len(session_hits)} 个、票档命中 {len(price_hits)} 个",
+            f"已启用零 OCR 序号定位（场次 {session_indices or '文字'}，票档 {price_indices or '文字'}）",
         )
     else:
-        box.add(
-            "场次/票档文字可见",
-            WARN,
-            "当前详情页看不到配置里的场次/票档文字（未开售时可能收起），开票前请手动展开一次购票页确认文字写法",
-        )
+        session_hits = [s for s in cfg.target.sessions if any(s in t for t in texts)]
+        price_hits = [p for p in cfg.target.prices if any(p in t for t in texts)]
+        if session_hits or price_hits:
+            box.add(
+                "场次/票档文字可见",
+                PASS,
+                f"场次命中 {len(session_hits)} 个、票档命中 {len(price_hits)} 个",
+            )
+        else:
+            box.add(
+                "场次/票档文字可见",
+                WARN,
+                "当前详情页看不到配置里的场次/票档文字（未开售时可能收起），开票前请手动展开一次购票页确认文字写法",
+            )
 
     # 6 时间同步
     try:

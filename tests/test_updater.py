@@ -25,7 +25,7 @@ from core.updater import (
     parse_version,
     save_update_settings,
 )
-from tests.test_gui import HAS_TK
+HAS_TK = False
 
 
 class _FakeResponse:

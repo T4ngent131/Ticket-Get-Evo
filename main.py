@@ -177,6 +177,25 @@ def _run_cli(args, cfg, logger) -> int:
         flow.run()
         logger.result("SUCCESS 已到待付款页，请立即手动付款")
         return EXIT_OK
+    except TakeoverRequired as exc:
+        slider_resumes = 0
+        while exc.reason == "slider" and slider_resumes < 3:
+            slider_resumes += 1
+            logger.result("TAKEOVER %s", exc.reason)
+            wait_human(driver, exc.reason, logger, cfg.human.beep)
+            try:
+                flow.resume_after_slider()
+                logger.result("SUCCESS 已到待付款页，请立即手动付款")
+                return EXIT_OK
+            except TakeoverRequired as next_exc:
+                exc = next_exc
+            except SoldOutError as inner_sold:
+                logger.result("SOLD_OUT %s", inner_sold)
+                return EXIT_SOLD_OUT
+        logger.result("TAKEOVER %s", exc.reason)
+        wait_human(driver, exc.reason, logger, cfg.human.beep)
+        logger.result("TAKEOVER_DONE 人工接管结束（%s）", exc.reason)
+        return EXIT_OK
     except PrecheckError as exc:
         logger.error("%s", exc)
         logger.result("PRECHECK_FAIL 自检未通过，已退出")

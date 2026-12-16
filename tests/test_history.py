@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from gui.history import (
+from core.history import (
     OUTCOME_LABEL,
     list_runs,
     parse_log,

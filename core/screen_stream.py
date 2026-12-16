@@ -52,12 +52,36 @@ def _recv_exact(sock: socket.socket, size: int, stop_event: threading.Event) -> 
 
 
 def _frame_to_rgb(frame: Any):
-    """把 PyAV VideoFrame 转成 RGB24 ndarray（yuv420p 走 cv2 避开 Windows sws_scale 死锁）。"""
+    """把 PyAV VideoFrame 转成 RGB24 ndarray（yuv420p 走纯 NumPy 转换避开 Windows sws_scale 死锁）。"""
     fmt = getattr(getattr(frame, "format", None), "name", "")
     if fmt in ("yuv420p", "yuvj420p"):
-        import cv2
+        import numpy as np
 
-        return cv2.cvtColor(frame.to_ndarray(), cv2.COLOR_YUV2RGB_I420)
+        plane = frame.to_ndarray()
+        total_h, w = plane.shape[:2]
+        h = (total_h * 2) // 3
+        y = plane[:h, :w].astype(np.float32)
+        uv_h = h // 2
+        uv_w = w // 2
+        uv_bytes = uv_h * uv_w
+        uv_flat = plane[h:, :w].reshape(-1)
+        u = uv_flat[:uv_bytes].reshape(uv_h, uv_w).repeat(2, axis=0).repeat(2, axis=1).astype(np.float32)
+        v = uv_flat[uv_bytes : 2 * uv_bytes].reshape(uv_h, uv_w).repeat(2, axis=0).repeat(2, axis=1).astype(np.float32)
+        if fmt == "yuv420p":
+            c = y - 16.0
+            d = u - 128.0
+            e = v - 128.0
+            r = 1.164383 * c + 1.596027 * e
+            g = 1.164383 * c - 0.391762 * d - 0.812968 * e
+            b = 1.164383 * c + 2.017232 * d
+        else:
+            d = u - 128.0
+            e = v - 128.0
+            r = y + 1.402 * e
+            g = y - 0.344136 * d - 0.714136 * e
+            b = y + 1.772 * d
+        rgb = np.stack((r, g, b), axis=-1)
+        return np.clip(rgb, 0, 255).astype(np.uint8)
     return frame.to_ndarray(format="rgb24")
 
 
@@ -184,7 +208,6 @@ class ScrcpyScreenStream:
             return False
         try:
             import numpy  # noqa: F401
-            import cv2  # noqa: F401
         except Exception:
             pass
         try:

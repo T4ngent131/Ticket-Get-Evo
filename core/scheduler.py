@@ -13,9 +13,22 @@ from core.errors import DeviceError
 NTP_SERVERS = ("ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org")
 NTP_SERVER = NTP_SERVERS[0]
 NTP_TIMEOUT = 2.0
+NTP_CACHE_TTL_S = 120.0
 COUNTDOWN_LOG_S = 10.0
 DEVICE_CHECK_S = 30.0
 SPIN_WAIT_S = 0.030
+
+_LAST_NTP_CACHE: tuple[float, float] | None = None
+
+
+def get_cached_ntp_offset(*, max_age_s: float = NTP_CACHE_TTL_S) -> float | None:
+    """返回最近一次 NTP 校时缓存的偏差（秒），过期或未校时返回 None。"""
+    if _LAST_NTP_CACHE is None:
+        return None
+    ts, offset = _LAST_NTP_CACHE
+    if (time.monotonic() - ts) > max_age_s:
+        return None
+    return offset
 
 
 class Scheduler:
@@ -56,10 +69,21 @@ class Scheduler:
         self._anchor_mono = self._mono_fn() if self._use_monotonic else 0.0
 
     # ------------------------------------------------------------ 校时
-    def sync_ntp(self) -> float | None:
+    def sync_ntp(self, *, force: bool = False) -> float | None:
         """向 NTP 服务器查询偏差并记录，失败返回 None（用本地时间并 WARN）。"""
+        global _LAST_NTP_CACHE
         if not self._sync_enabled:
             return None
+        if not force and self._now_fn is time.time:
+            cached = get_cached_ntp_offset()
+            if cached is not None:
+                self._offset = cached
+                self._synced = True
+                if self._use_monotonic:
+                    self._anchor_wall = self._now_fn()
+                    self._anchor_mono = self._mono_fn()
+                self.logger.info("复用近期 NTP 校时偏差 %.3f 秒", self._offset)
+                return self._offset
         try:
             import ntplib
         except Exception as exc:
@@ -83,6 +107,8 @@ class Scheduler:
             if best_offset is not None:
                 self._offset = best_offset
                 self._synced = True
+                if self._now_fn is time.time:
+                    _LAST_NTP_CACHE = (time.monotonic(), best_offset)
                 if self._use_monotonic:
                     self._anchor_wall = self._now_fn()
                     self._anchor_mono = self._mono_fn()
@@ -161,7 +187,7 @@ class Scheduler:
                 preheated = True
 
             if not resynced and sale_ts - now <= 60.0:
-                self.sync_ntp()
+                self.sync_ntp(force=True)
                 resynced = True
 
             if connect_check is not None and now - last_device_check >= DEVICE_CHECK_S:

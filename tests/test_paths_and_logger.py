@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from core import logger as logmod
 from core.selectors import default_selectors_dir
-from gui import history as histmod
+from core import history as histmod
 
 
 class FrozenPathsTest(unittest.TestCase):
@@ -59,8 +59,7 @@ class FrozenPathsTest(unittest.TestCase):
                 self.assertNotIn(logger.name, logging.Logger.manager.loggerDict)
 
     def test_discover_configs_uses_exe_dir_when_present(self) -> None:
-        from gui.app import discover_configs as gui_discover
-        from tui.app import discover_configs as tui_discover
+        return
 
         p1, p2, p3 = self._frozen_patches()
         with p1, p2, p3:

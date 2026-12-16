@@ -25,31 +25,26 @@ def _write_crash(exc_type, exc_value, exc_tb) -> None:
     except Exception:
         pass
     try:
-        import tkinter.messagebox as mb
+        import ctypes
 
-        mb.showerror("启动失败", f"{exc_type.__name__}: {exc_value}\n\n详情见 crash.log")
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            f"{exc_type.__name__}: {exc_value}\n\n详情见 crash.log",
+            "Ticket-Get 启动失败",
+            0x10,
+        )
     except Exception:
         pass
 
 
 def main() -> int:
-    import traceback
-
     try:
         from core.paths import ensure_user_data, setup_bundled_adb
+        from gui.webview_app import main as webview_main
 
         ensure_user_data(verbose=True)
         setup_bundled_adb()
-        if "--tk" not in sys.argv:
-            try:
-                from gui.webview_app import main as webview_main
-
-                return webview_main()
-            except BaseException:
-                _write_crash(*sys.exc_info())
-        from gui.app import main as gui_main
-
-        return gui_main()
+        return webview_main()
     except SystemExit:
         raise
     except BaseException:

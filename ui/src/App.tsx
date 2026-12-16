@@ -9,7 +9,7 @@ import { HistoryView } from "./views/HistoryView";
 import { SettingsUpdateView } from "./views/SettingsUpdateView";
 
 const EMPTY_SNAPSHOT: AppSnapshot = {
-  version: "2.0.2",
+  version: "2.0.3",
   selected_serial: "",
   current_config_path: "",
   auto_leak: false,
@@ -28,11 +28,14 @@ const EMPTY_SNAPSHOT: AppSnapshot = {
     chain_ms: 0,
     takeover_reason: null,
     waiting_for_human: false,
+    ntp_offset_s: null,
+    scrcpy_ready: false,
+    takeover_screenshot: "",
   },
   logs: { version: 0, items: [] },
   update: {
     phase: "idle",
-    current_version: "2.0.2",
+    current_version: "2.0.3",
     message: "",
     downloaded_bytes: 0,
     total_bytes: 0,

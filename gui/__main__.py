@@ -2,7 +2,7 @@
 
 import sys
 
-from gui.app import main
+from gui.webview_app import main
 
 if __name__ == "__main__":
     sys.exit(main())

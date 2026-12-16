@@ -84,7 +84,24 @@ export function HistoryView({ onReplay }: Props) {
                   </div>
                   <div className="mt-1 text-[12px] text-[var(--text-faint)]">
                     {r.stamp_text} · {r.label} · {r.line_count} 行
+                    {r.chain_ms ? ` · 全链路 ${r.chain_ms}ms` : ""}
                   </div>
+                  {r.steps && r.steps.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {r.steps.map((st, idx) => (
+                        <span
+                          key={`${st.state}-${idx}`}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums ${
+                            st.ms >= 800
+                              ? "bg-[var(--warn-bg)] text-[var(--warn)]"
+                              : "bg-[var(--bg-muted)] text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {st.state} {st.ms >= 1000 ? `${(st.ms / 1000).toFixed(1)}s` : `${st.ms}ms`}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <button
                   type="button"

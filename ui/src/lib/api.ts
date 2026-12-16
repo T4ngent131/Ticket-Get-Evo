@@ -204,6 +204,12 @@ export async function pickLocalInstallerFile(): Promise<string | null> {
   return null;
 }
 
+export function buildScreenshotUrl(path: string): string {
+  const base = cachedConfig?.baseUrl || "";
+  const token = cachedConfig?.token || "";
+  const q = token ? `&token=${encodeURIComponent(token)}` : "";
+  return `${base}/api/screenshot?path=${encodeURIComponent(path)}${q}`;
+}
 export function connectEvents(onState: (snap: AppSnapshot) => void): () => void {
   let es: EventSource | null = null;
   let closed = false;

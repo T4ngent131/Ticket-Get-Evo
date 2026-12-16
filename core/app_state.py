@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -133,6 +134,9 @@ class RunSnapshot:
     chain_ms: int = 0
     takeover_reason: str | None = None
     waiting_for_human: bool = False
+    ntp_offset_s: float | None = None
+    scrcpy_ready: bool = False
+    takeover_screenshot: str = ""
 
 
 class EngineBridge(logging.Handler):
@@ -160,9 +164,27 @@ class EngineBridge(logging.Handler):
         if "需要人工接管" in message:
             self.app.on_takeover(message)
             return
-        if "人工接管确认完成" in message:
+        if "人工接管确认完成" in message or "检测到已离开滑块验证页" in message:
             with self.app._lock:
                 self.app.snapshot.waiting_for_human = False
+            return
+        if "scrcpy 实时帧流已就绪" in message:
+            with self.app._lock:
+                self.app.snapshot.scrcpy_ready = True
+            return
+        if "接管现场截图：" in message:
+            shot = message.split("接管现场截图：", 1)[1].strip()
+            with self.app._lock:
+                self.app.snapshot.takeover_screenshot = shot
+            return
+        m_ntp = re.search(r"本机偏差\s*([+-]?\d+\.\d+)\s*秒", message)
+        if m_ntp:
+            try:
+                val = float(m_ntp.group(1))
+                with self.app._lock:
+                    self.app.snapshot.ntp_offset_s = val
+            except ValueError:
+                pass
 
 
 class AppState:
@@ -328,4 +350,7 @@ class AppState:
                 chain_ms=snap.chain_ms,
                 takeover_reason=snap.takeover_reason,
                 waiting_for_human=snap.waiting_for_human,
+                ntp_offset_s=snap.ntp_offset_s,
+                scrcpy_ready=snap.scrcpy_ready,
+                takeover_screenshot=snap.takeover_screenshot,
             )

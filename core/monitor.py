@@ -101,6 +101,7 @@ def run_leak(
     now_fn: Callable[[], float] = time.time,
     max_rounds: int | None = None,
     jitter_fn: Callable[[float], float] | None = None,
+    duration_s: float | None = None,
 ) -> bool:
     """捡漏轮询。
 
@@ -116,7 +117,7 @@ def run_leak(
         RiskControlError: 捡漏过程中累计触发风控。
     """
     interval = max(LEAK_MIN_INTERVAL_S, float(cfg.strategy.leak_interval_s))
-    duration = float(cfg.strategy.leak_duration_min) * 60.0
+    duration = float(duration_s) if duration_s is not None else float(cfg.strategy.leak_duration_min) * 60.0
     refresh_mode = str(getattr(cfg.strategy, "leak_refresh", "pull") or "pull")
     jitter = jitter_fn or _default_jitter
     started = now_fn()

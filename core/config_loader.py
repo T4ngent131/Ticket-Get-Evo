@@ -46,6 +46,7 @@ class ShowSection:
     name: str
     keyword: str
     sale_time: datetime
+    item_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -246,6 +247,7 @@ def load_config(path: str | Path, logger: logging.Logger | None = None) -> ShowC
     name = _as_str(show_raw.get("name"), "show.name")
     keyword = _as_str(show_raw.get("keyword"), "show.keyword")
     sale_text = _as_str(show_raw.get("sale_time"), "show.sale_time")
+    item_id = _as_str(show_raw.get("item_id"), "show.item_id", default="")
     try:
         naive = datetime.strptime(sale_text, DATE_FORMAT)
     except ValueError as exc:
@@ -313,7 +315,7 @@ def load_config(path: str | Path, logger: logging.Logger | None = None) -> ShowC
     return ShowConfig(
         platform=platform_id,
         platform_info=platform_info,
-        show=ShowSection(name=name, keyword=keyword, sale_time=sale_time),
+        show=ShowSection(name=name, keyword=keyword, sale_time=sale_time, item_id=item_id),
         target=TargetSection(
             sessions=sessions,
             prices=prices,

@@ -38,6 +38,7 @@ EXIT_OTHER = 1
 EXIT_PRECHECK = 2
 EXIT_SOLD_OUT = 3
 EXIT_RISK = 4
+MAX_SLIDER_RESUMES = 3
 
 TAKEOVER_HINT = {
     "slider": "请手动拖动滑块完成验证，完成后按 Enter 让脚本继续收尾",
@@ -100,14 +101,40 @@ def make_wait_human(
         human_event.clear()
         if on_takeover is not None:
             on_takeover(reason)
+        if driver is not None and hasattr(driver, "screenshot"):
+            try:
+                shot = driver.screenshot(f"takeover_{reason}")
+                if shot:
+                    log.info("接管现场截图：%s", shot)
+            except Exception:
+                pass
         log.warning("需要人工接管（%s）：%s", reason, TAKEOVER_HINT.get(reason, "请人工处理"))
         try:
             beep(3, beep_enabled)
         except Exception:
             pass
+        clear_streak = 0
+        last_check = 0.0
         while not human_event.is_set():
             if stop_event.is_set():
                 raise StopRequested()
+            if reason == "slider" and driver is not None and hasattr(driver, "has_marker"):
+                now_m = time.monotonic()
+                if (now_m - last_check) >= 0.25:
+                    last_check = now_m
+                    try:
+                        still = driver.has_marker("slider_markers", check_app_current=True)
+                    except TypeError:
+                        still = driver.has_marker("slider_markers")
+                    except Exception:
+                        still = True
+                    if not still:
+                        clear_streak += 1
+                        if clear_streak >= 2:
+                            log.info("检测到已离开滑块验证页，自动续跑")
+                            return True
+                    else:
+                        clear_streak = 0
             time.sleep(0.1)
         human_event.clear()
         log.info("人工接管确认完成（%s），继续", reason)
@@ -119,7 +146,7 @@ def make_wait_human(
 def build_device(cfg, *, mock: bool, serial: str = ""):
     """按模式构造设备：真机 Device 或演示用 MockDevice。"""
     if mock:
-        from tui.mock_device import MockDevice, MockScenario
+        from core.mock_device import MockDevice, MockScenario
 
         scenario = MockScenario(
             sessions=list(cfg.target.sessions),
@@ -138,13 +165,24 @@ def build_device(cfg, *, mock: bool, serial: str = ""):
     return device
 
 
-def _run_leak_then_flow(driver, cfg, flow, logger: logging.Logger, sleep) -> int:
+def _run_leak_then_flow(driver, cfg, flow, logger: logging.Logger, sleep, wait_human=None) -> int:
     from datetime import datetime
     from core.config_loader import sale_timezone
 
     deadline = datetime.now(tz=sale_timezone()).timestamp() + float(cfg.strategy.leak_duration_min) * 60.0
-    while datetime.now(tz=sale_timezone()).timestamp() < deadline:
-        found = run_leak(driver, cfg, flow, logger, sleep_fn=sleep)
+    slider_resumes = 0
+    while True:
+        rem_s = deadline - datetime.now(tz=sale_timezone()).timestamp()
+        if rem_s <= 0:
+            break
+        try:
+            found = run_leak(driver, cfg, flow, logger, sleep_fn=sleep, duration_s=rem_s)
+        except TakeoverRequired as exc:
+            if exc.reason == "slider" and wait_human is not None and slider_resumes < MAX_SLIDER_RESUMES:
+                slider_resumes += 1
+                wait_human(driver, exc.reason, logger, cfg.human.beep)
+                continue
+            raise
         if not found:
             result_log(logger, "SOLD_OUT 捡漏结束，未发现可购票")
             return EXIT_SOLD_OUT
@@ -152,14 +190,40 @@ def _run_leak_then_flow(driver, cfg, flow, logger: logging.Logger, sleep) -> int
             flow.run_from_buying(stop_stream_on_exit=False)
             result_log(logger, "SUCCESS 已到待付款页")
             return EXIT_OK
+        except TakeoverRequired as exc:
+            if exc.reason == "slider" and wait_human is not None and slider_resumes < MAX_SLIDER_RESUMES:
+                slider_resumes += 1
+                wait_human(driver, exc.reason, logger, cfg.human.beep)
+                try:
+                    flow.resume_after_slider(stop_stream_on_exit=False)
+                    result_log(logger, "SUCCESS 已到待付款页")
+                    return EXIT_OK
+                except SoldOutError as inner_exc:
+                    exc = inner_exc
+            else:
+                raise
         except SoldOutError as exc:
             logger.info("本轮捡漏进选票页后仍无目标票（%s），退回详情页继续盯防", exc)
+        keyword = getattr(getattr(cfg, "show", None), "keyword", "")
+        for _ in range(3):
             try:
-                if driver.exists_by_name("confirm_button"):
-                    driver.press_back()
+                if keyword and any(keyword in t for t in driver.current_texts()):
+                    break
+                driver.press_back()
+                sleep(0.35)
+            except Exception:
+                break
+        if cfg.platform == "damai" and getattr(cfg.show, "item_id", ""):
+            try:
+                if keyword and not any(keyword in t for t in driver.current_texts()):
+                    from core.web_lookup import open_damai_item_on_device, wait_damai_detail_ready
+
+                    serial = getattr(getattr(driver, "device", None), "serial", "")
+                    if open_damai_item_on_device(cfg.show.item_id, serial):
+                        wait_damai_detail_ready(serial, timeout_s=4.0)
             except Exception:
                 pass
-            sleep(max(2.0, float(cfg.strategy.leak_interval_s)))
+        sleep(max(2.0, float(cfg.strategy.leak_interval_s)))
     result_log(logger, "SOLD_OUT 捡漏结束，未发现可购票")
     return EXIT_SOLD_OUT
 
@@ -245,7 +309,7 @@ def run_session(
             if not mock:
                 flow._warmup_media_async()
             phase("捡漏")
-            return _run_leak_then_flow(driver, cfg, flow, logger, sleep)
+            return _run_leak_then_flow(driver, cfg, flow, logger, sleep, wait_human=wait_human)
 
         phase("确认页面")
         flow.ensure_ready()
@@ -253,14 +317,10 @@ def run_session(
         if mode == "run" and not ignore_sale_time:
             phase("等待开票")
             scheduler = Scheduler(cfg, logger, sleep_fn=sleep, sync_ntp=not mock)
-            from datetime import datetime
-            from core.config_loader import sale_timezone
-
-            if cfg.show.sale_time > datetime.now(tz=sale_timezone()):
-                try:
-                    scheduler.sync_ntp()
-                except Exception:
-                    pass
+            try:
+                scheduler.sync_ntp()
+            except Exception:
+                pass
             scheduler.wait_until_sale(
                 on_preheat=flow.preheat,
                 connect_check=lambda: getattr(device, "is_connected", lambda: True)(),
@@ -268,14 +328,27 @@ def run_session(
             )
 
         phase("抢票")
+        slider_resumes = 0
         try:
             flow.run(stop_stream_on_exit=False)
+        except TakeoverRequired as exc:
+            while exc.reason == "slider" and slider_resumes < MAX_SLIDER_RESUMES:
+                slider_resumes += 1
+                beep_enabled = cfg.human.beep if cfg is not None else True
+                wait_human(driver, exc.reason, logger, beep_enabled)
+                try:
+                    flow.resume_after_slider(stop_stream_on_exit=False)
+                    break
+                except TakeoverRequired as next_exc:
+                    exc = next_exc
+            else:
+                raise exc
         except SoldOutError as exc:
             result_log(logger, "SOLD_OUT %s", exc)
             should_leak = auto_leak or (ask_leak_fn() if ask_leak_fn is not None else False)
             if should_leak:
                 phase("捡漏")
-                return _run_leak_then_flow(driver, cfg, flow, logger, sleep)
+                return _run_leak_then_flow(driver, cfg, flow, logger, sleep, wait_human=wait_human)
             return EXIT_SOLD_OUT
 
         result_log(logger, "SUCCESS 已到待付款页，请立即手动付款")

@@ -50,8 +50,9 @@ from core.web_lookup import (
     resolve_damai_item_id,
     wait_damai_detail_ready,
 )
-from gui.history import list_runs, log_dir, read_log_text, to_display_lines
-from tui.state import AppState
+from core.history import list_runs, log_dir, read_log_text, to_display_lines
+from core.app_state import AppState
+from core.scheduler import get_cached_ntp_offset
 
 
 def _serialize_update_snapshot(snap: UpdateSnapshot) -> dict[str, Any]:
@@ -160,6 +161,9 @@ class ApiRuntime:
                 "chain_ms": snap.chain_ms,
                 "takeover_reason": snap.takeover_reason,
                 "waiting_for_human": snap.waiting_for_human,
+                "ntp_offset_s": snap.ntp_offset_s if snap.ntp_offset_s is not None else get_cached_ntp_offset(),
+                "scrcpy_ready": snap.scrcpy_ready,
+                "takeover_screenshot": snap.takeover_screenshot,
             },
             "logs": {
                 "version": log_ver,
@@ -190,6 +194,9 @@ class ApiRuntime:
             len(snap.steps),
             snap.running,
             snap.waiting_for_human,
+            snap.ntp_offset_s,
+            snap.scrcpy_ready,
+            snap.takeover_screenshot,
         )
 
 
@@ -334,6 +341,7 @@ def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = Non
                                 "display_name": e.display_name,
                                 "platform": e.cfg.platform if e.cfg else "damai",
                                 "sale_time": e.cfg.show.sale_time.strftime("%Y-%m-%d %H:%M:%S") if e.cfg else "",
+                                "item_id": getattr(e.cfg.show, "item_id", "") if e.cfg else "",
                                 "sessions": list(e.cfg.target.sessions) if e.cfg else [],
                                 "prices": list(e.cfg.target.prices) if e.cfg else [],
                                 "session_indices": list(e.cfg.target.session_indices) if e.cfg else [],
@@ -361,6 +369,8 @@ def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = Non
                                     "outcome": r.outcome,
                                     "line_count": r.log_lines,
                                     "is_success": r.is_success,
+                                    "steps": [{"state": st, "ms": ms} for st, ms in r.steps],
+                                    "chain_ms": r.chain_ms,
                                 }
                                 for r in runs
                             ]
@@ -382,6 +392,27 @@ def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = Non
                     text = read_log_text(target)
                     lines = [{"level": lv, "text": txt} for lv, txt in to_display_lines(text)]
                     self._send_json(200, {"lines": lines})
+                elif path == "/api/screenshot":
+                    raw_p = (query.get("path") or [""])[0]
+                    if not raw_p:
+                        self._send_json(400, {"error": "missing path"})
+                        return
+                    target = Path(raw_p).resolve()
+                    base = log_dir().resolve()
+                    if target != base and base not in target.parents:
+                        self._send_json(403, {"error": "forbidden path"})
+                        return
+                    if not target.is_file():
+                        self._send_json(404, {"error": "not found"})
+                        return
+                    data = target.read_bytes()
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
                 elif path == "/api/update/settings":
                     s = load_update_settings()
                     self._send_json(
@@ -500,13 +531,14 @@ def _make_handler(runtime: ApiRuntime, token: str, static_dir: Path | None = Non
                         return
                     dev = Device(serial)
                     dev.connect()
-                    open_damai_item_on_device(dev, item_id)
-                    wait_damai_detail_ready(dev, timeout_s=6.0)
+                    open_damai_item_on_device(item_id, serial)
+                    wait_damai_detail_ready(serial, timeout_s=6.0)
                     extracted = capture_from_device(serial, "damai")
                     self._send_json(
                         200,
                         {
                             "platform": extracted.platform,
+                            "item_id": item_id,
                             "show_name": extracted.show_name,
                             "keyword": extracted.keyword,
                             "sale_time": extracted.sale_time,

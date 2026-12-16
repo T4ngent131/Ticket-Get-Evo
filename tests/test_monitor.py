@@ -195,6 +195,25 @@ class MonitorUnitTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "slider")
 
+    def test_run_leak_respects_custom_duration_s(self) -> None:
+        now = [0.0]
+
+        def fake_sleep(s: float) -> None:
+            now[0] += s
+
+        ok = run_leak(
+            _DummyDriver(buy_btn=True, sold_out=True),
+            _cfg(interval=2.0, duration_min=30, refresh="pull"),
+            _DummyFlow(),
+            _logger(),
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            duration_s=3.5,
+            jitter_fn=lambda v: v,
+        )
+        self.assertFalse(ok)
+        self.assertLess(now[0], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()

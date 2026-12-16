@@ -54,6 +54,9 @@ export interface RunSnapshot {
   chain_ms: number;
   takeover_reason: string | null;
   waiting_for_human: boolean;
+  ntp_offset_s: number | null;
+  scrcpy_ready: boolean;
+  takeover_screenshot: string;
 }
 
 export interface AppSnapshot {
@@ -84,6 +87,7 @@ export interface ShowItem {
   display_name: string;
   platform: string;
   sale_time: string;
+  item_id?: string;
   sessions: string[];
   prices: string[];
   session_indices: number[];
@@ -102,6 +106,8 @@ export interface HistoryRun {
   outcome: string;
   line_count: number;
   is_success: boolean;
+  steps?: { state: string; ms: number }[];
+  chain_ms?: number;
 }
 
 export interface SkuBox {

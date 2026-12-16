@@ -50,17 +50,7 @@ HIDDEN_IMPORTS = [
     "lxml",
     "lxml.etree",
     "tzdata",
-    "tkinter",
-    "tkinter.ttk",
-    "tkinter.font",
-    "tkinter.filedialog",
-    "tkinter.messagebox",
-    "rapidocr_onnxruntime",
-    "onnxruntime",
-    "cv2",
     "numpy",
-    "pyclipper",
-    "shapely",
     "av",
     "webview",
     "webview.platforms.edgechromium",
@@ -75,14 +65,12 @@ COLLECT_DATA = [
     "uiautomator2",
     "adbutils",
     "tzdata",
-    "rapidocr_onnxruntime",
     "webview",
     "clr_loader",
     "pythonnet",
 ]
 
 COLLECT_BINARIES = [
-    "onnxruntime",
     "av",
     "webview",
     "clr_loader",
@@ -92,9 +80,11 @@ COLLECT_BINARIES = [
 # 明确排除的重型/无关模块，减小体积。
 # 注意：不要排除 email / http / html / xmlrpc —— urllib.parse、urllib.request
 # 这些标准库会间接 import 它们，排除后运行期会 ModuleNotFoundError。
-# 也不要排除 PIL / numpy / cv2 —— uiautomator2 依赖 PIL，rapidocr-onnxruntime 依赖 numpy/cv2。
+# 也不要排除 PIL / numpy —— uiautomator2 / scrcpy 依赖它们。
 EXCLUDES = [
     "pandas", "matplotlib", "scipy",
+    "tkinter", "_tkinter",
+    "cv2", "onnxruntime", "rapidocr_onnxruntime", "pyclipper", "shapely",
     "unittest", "pydoc", "doctest", "test", "tests",
     "pdb", "setuptools", "pip", "wheel",
 ]

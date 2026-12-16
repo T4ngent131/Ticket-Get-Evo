@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +47,8 @@ class RunRecord:
     label: str            # 中文标签
     log_lines: int
     size_bytes: int
+    steps: list[tuple[str, int]] = field(default_factory=list)
+    chain_ms: int = 0
 
     @property
     def stamp_text(self) -> str:
@@ -71,6 +73,25 @@ def log_dir(root: Path | None = None) -> Path:
 
 FAST_PARSE_THRESHOLD = 65536
 TAIL_READ_BYTES = 32768
+
+
+_STEP_DONE_RE = re.compile(
+    r"(BUYING|SELECT_SESSION|SELECT_PRICE|CONFIRM|SELECT_VIEWER|SUBMIT)\s+完成\s+ok=(?:True|False)\s+\(\+(\d+)ms\)"
+)
+
+
+def _extract_steps(text: str) -> tuple[list[tuple[str, int]], int]:
+    steps: list[tuple[str, int]] = []
+    chain_ms = 0
+    for line in text.splitlines():
+        m = _STEP_DONE_RE.search(line)
+        if not m:
+            continue
+        state = m.group(1)
+        ms = int(m.group(2))
+        steps.append((state, ms))
+        chain_ms += ms
+    return steps, chain_ms
 
 
 def _extract_outcome(text: str) -> str:
@@ -131,6 +152,9 @@ def parse_log(path: Path) -> RunRecord | None:
             if not outcome:
                 raw = path.read_text(encoding="utf-8", errors="replace")
                 outcome = _extract_outcome(raw)
+                steps, chain_ms = _extract_steps(raw)
+            else:
+                steps, chain_ms = _extract_steps(tail_text)
         except OSError:
             return None
     else:
@@ -140,6 +164,7 @@ def parse_log(path: Path) -> RunRecord | None:
             return None
         line_count = len(raw.splitlines())
         outcome = _extract_outcome(raw)
+        steps, chain_ms = _extract_steps(raw)
 
     return RunRecord(
         path=path,
@@ -149,6 +174,8 @@ def parse_log(path: Path) -> RunRecord | None:
         label=OUTCOME_LABEL.get(outcome, "未识别"),
         log_lines=line_count,
         size_bytes=size,
+        steps=steps,
+        chain_ms=chain_ms,
     )
 
 

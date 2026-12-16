@@ -142,13 +142,18 @@ def form_to_config_dict(form: dict[str, Any]) -> dict[str, Any]:
     if price_indices:
         target_dict["price_indices"] = price_indices
 
+    show_dict: dict[str, Any] = {
+        "name": str(form.get("show_name", "")).strip(),
+        "keyword": str(form.get("keyword", "")).strip(),
+        "sale_time": str(form.get("sale_time", "")).strip(),
+    }
+    item_id = str(form.get("item_id", "")).strip()
+    if item_id:
+        show_dict["item_id"] = item_id
+
     return {
         "platform": str(form.get("platform", "damai")).strip(),
-        "show": {
-            "name": str(form.get("show_name", "")).strip(),
-            "keyword": str(form.get("keyword", "")).strip(),
-            "sale_time": str(form.get("sale_time", "")).strip(),
-        },
+        "show": show_dict,
         "target": target_dict,
         "viewers": viewers,
         "seat": {
@@ -208,6 +213,7 @@ def config_to_form_dict(cfg: ShowConfig | None = None) -> dict[str, Any]:
         "show_name": cfg.show.name,
         "keyword": cfg.show.keyword,
         "sale_time": cfg.show.sale_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "item_id": getattr(cfg.show, "item_id", ""),
         "sessions": ", ".join(cfg.target.sessions),
         "prices": ", ".join(cfg.target.prices),
         "session_indices": ", ".join(str(i) for i in getattr(cfg.target, "session_indices", [])),

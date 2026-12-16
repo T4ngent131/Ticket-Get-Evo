@@ -880,6 +880,28 @@ class SecurityShieldAndRecoveryTest(unittest.TestCase):
         self.assertEqual(ctx.exception.reason, "viewer_confirm")
         self.assertEqual(drv_to.scrolled, 0)
 
+    def test_resume_after_slider_routes_payment_order_sku_and_detail(self) -> None:
+        clock = _Clock(100.0)
+        cfg = make_cfg(quantity=1, viewers=["张三"])
+
+        drv_pay = FakeDriver(quantity=1, viewer_count=1)
+        drv_pay.page = "payment"
+        res_pay = Flow(drv_pay, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now).resume_after_slider()
+        self.assertEqual(res_pay.state, State.SUCCESS)
+
+        drv_ord = FakeDriver(quantity=1, viewer_count=1)
+        drv_ord.viewers = ["张三"]
+        drv_ord.page = "order"
+        res_ord = Flow(drv_ord, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now).resume_after_slider()
+        self.assertEqual(res_ord.state, State.SUCCESS)
+        self.assertEqual(drv_ord.submit_clicks, 1)
+
+        drv_sku = FakeDriver(quantity=1, viewer_count=1)
+        drv_sku.viewers = ["张三"]
+        drv_sku.page = "session"
+        res_sku = Flow(drv_sku, cfg, _logger(), sleep_fn=clock.sleep, now_fn=clock.now).resume_after_slider()
+        self.assertEqual(res_sku.state, State.SUCCESS)
+
 
 if __name__ == "__main__":
     unittest.main()

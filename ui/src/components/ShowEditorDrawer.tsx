@@ -17,6 +17,7 @@ export function ShowEditorDrawer({ editing, serial, onSaved, onClose }: Props) {
   const [platform, setPlatform] = useState(String(f.platform || editing?.platform || "damai"));
   const [keyword, setKeyword] = useState(String(f.keyword || ""));
   const [saleTime, setSaleTime] = useState(String(f.sale_time || editing?.sale_time || ""));
+  const [itemId, setItemId] = useState(String(f.item_id || editing?.item_id || ""));
   const [sessions, setSessions] = useState(String(f.sessions || (editing?.sessions || []).join(", ")));
   const [prices, setPrices] = useState(String(f.prices || (editing?.prices || []).join(", ")));
   const [sessionIndices, setSessionIndices] = useState(
@@ -99,6 +100,7 @@ export function ShowEditorDrawer({ editing, serial, onSaved, onClose }: Props) {
     setBusyMsg("正在从大麦链接拉取…");
     try {
       const res = await api.fetchWeb(webUrl.trim());
+      if (res.item_id) setItemId(res.item_id);
       if (res.show_name) setName(res.show_name);
       if (res.keyword) setKeyword(res.keyword);
       if (res.sale_time) setSaleTime(res.sale_time);
@@ -133,6 +135,7 @@ export function ShowEditorDrawer({ editing, serial, onSaved, onClose }: Props) {
           platform,
           keyword: keyword.trim() || name.trim().slice(0, 6),
           sale_time: saleTime.trim(),
+          item_id: itemId.trim(),
           sessions,
           prices,
           session_indices: sessionIndices,

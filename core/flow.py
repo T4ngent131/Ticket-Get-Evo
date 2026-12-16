@@ -196,6 +196,40 @@ class Flow:
             self._sleep(min(step_s, max(0.0, deadline - self._now())))
         return False
 
+    def _wait_frame_settle(
+        self,
+        before_rgb,
+        *,
+        gate_max_s: float = FRAME_GATE_MAX_S,
+        settle_s: float = 0.05,
+    ) -> tuple[bool, int]:
+        """等待 scrcpy 画面从 before_rgb 发生跳变并短暂稳定，避开转场动画高峰。"""
+        if before_rgb is None:
+            return False, 0
+        from core.pixel_probe import frame_diff_ratio
+
+        started = self._now()
+        gate_loops = 0
+        while (self._now() - started) < gate_max_s:
+            cur_rgb = self._capture_live_rgb()
+            if cur_rgb is None:
+                return False, gate_loops
+            if frame_diff_ratio(before_rgb, cur_rgb) < FRAME_GATE_DIFF:
+                gate_loops += 1
+                self._sleep(0.015)
+                continue
+            if settle_s > 0:
+                prev = cur_rgb
+                settle_end = self._now() + settle_s
+                while self._now() < settle_end:
+                    self._sleep(0.015)
+                    nxt = self._capture_live_rgb()
+                    if nxt is None or frame_diff_ratio(prev, nxt) < 0.08:
+                        break
+                    prev = nxt
+            return True, gate_loops
+        return True, gate_loops
+
     def _wait_session_price_refresh_step(self) -> bool:
         """切场次后在 PRICE_REFRESH_WAIT_S 窗口内走本地轻量等待，替代 400ms 死等。"""
         if self._session_switched_at is None:
@@ -448,10 +482,41 @@ class Flow:
 
     def run_from_buying(self, *, stop_stream_on_exit: bool = True) -> FlowResult:
         """从 BUYING 开始跑后续状态机（--leak-only 与捡漏切回也走这里）。"""
+        return self._run_state_loop(State.BUYING, stop_stream_on_exit=stop_stream_on_exit)
+
+    def resume_after_slider(self, *, stop_stream_on_exit: bool = True) -> FlowResult:
+        """滑块验证人工完成后自动判页并续跑状态机。"""
+        self._sleep(0.3)
+        target_state: State | None = None
+        with _driver_frame(self.driver, allow_rpc_fallback=False):
+            if _has_marker(self.driver, "payment_page_markers", check_app_current=True):
+                return self._finish_success()
+            if _has_marker(self.driver, "slider_markers", check_app_current=True):
+                self._takeover("slider", "滑块验证尚未通过，请继续手动完成")
+            if (
+                self.driver.selected_viewer_count() is not None
+                or self.driver.has_marker("viewer_section_markers")
+                or self.driver.exists_by_name("submit_order_button")
+            ):
+                target_state = State.SELECT_VIEWER
+            elif (
+                self.driver.exists_by_name("confirm_button")
+                or self.driver.exists_by_name("session_option")
+                or self.driver.exists_by_name("price_option")
+            ):
+                target_state = State.SELECT_SESSION
+            else:
+                target_state = State.BUYING
+        self.logger.info("滑块验证后自动判页续跑 → %s", target_state.value)
+        return self._run_state_loop(target_state, stop_stream_on_exit=stop_stream_on_exit)
+
+    def _run_state_loop(self, start_state: State, *, stop_stream_on_exit: bool = True) -> FlowResult:
         try:
-            state = self._buying()
+            state = start_state
             while True:
-                if state == State.SELECT_SESSION:
+                if state == State.BUYING:
+                    state = self._buying()
+                elif state == State.SELECT_SESSION:
                     state = self._select_session()
                 elif state == State.SELECT_PRICE:
                     state = self._select_price()
@@ -1037,20 +1102,16 @@ class Flow:
         rounds = 0
         gate_loops = 0
         snap_none = 0
+        dump_max_ms = 0
         section_seen_at: float | None = None
         last_app_check = started
         exit_reason = "timeout"
         try:
             while True:
                 if before_rgb is not None and (self._now() - started) < FRAME_GATE_MAX_S:
-                    cur_rgb = self._capture_live_rgb()
-                    if cur_rgb is not None:
-                        from core.pixel_probe import frame_diff_ratio
-
-                        if frame_diff_ratio(before_rgb, cur_rgb) < FRAME_GATE_DIFF:
-                            gate_loops += 1
-                            self._sleep(0.015)
-                            continue
+                    settled, gl = self._wait_frame_settle(before_rgb, gate_max_s=FRAME_GATE_MAX_S, settle_s=0.05)
+                    gate_loops += gl
+                    if settled:
                         before_rgb = None
                 rounds += 1
                 congestion_text = None
@@ -1067,6 +1128,9 @@ class Flow:
                     if _has_marker(self.driver, "slider_markers", check_app_current=check_app):
                         exit_reason = "slider"
                         return "slider"
+                    dump_ms = int(getattr(self.driver, "last_dump_ms", 0) or 0)
+                    if dump_ms > dump_max_ms:
+                        dump_max_ms = dump_ms
                     if getattr(self.driver, "last_frame_empty", False):
                         snap_none += 1
                         empty_frame = True
@@ -1133,6 +1197,7 @@ class Flow:
                         "rounds": rounds,
                         "gate_loops": gate_loops,
                         "snap_none": snap_none,
+                        "dump_max_ms": dump_max_ms,
                         "reason": exit_reason,
                     }
                 )
@@ -1209,11 +1274,12 @@ class Flow:
         ) -> None:
             suffix = f" {note}" if note else ""
             self.logger.info(
-                "观演人耗时拆分：wait=%dms(rounds=%d,gate=%d,empty=%d,by=%s) click=%dms scroll=%dms(%d次) verify=%dms%s",
+                "观演人耗时拆分：wait=%dms(rounds=%d,gate=%d,empty=%d,dump_max=%dms,by=%s) click=%dms scroll=%dms(%d次) verify=%dms%s",
                 wait_ms,
                 int(wait_stats.get("rounds", 0) or 0),
                 int(wait_stats.get("gate_loops", 0) or 0),
                 int(wait_stats.get("snap_none", 0) or 0),
+                int(wait_stats.get("dump_max_ms", 0) or 0),
                 str(wait_stats.get("reason", "unknown")),
                 click_ms,
                 scroll_ms,

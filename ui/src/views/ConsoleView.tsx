@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Play, RefreshCw, Search, ShieldCheck, Square, Trash2, Zap } from "lucide-react";
-import { api } from "../lib/api";
+import { api, buildScreenshotUrl } from "../lib/api";
 import { AppSnapshot, DeviceInfo, ShowItem } from "../types/ticket";
 
 const TIMELINE_STEPS = [
@@ -56,7 +56,7 @@ export function ConsoleView({
   replayData,
   onExitReplay,
 }: Props) {
-  const [autoLeak, setAutoLeak] = useState(false);
+  const [autoLeak, setAutoLeak] = useState(() => localStorage.getItem("tg_auto_leak") === "1");
   const [logFilter, setLogFilter] = useState<"all" | "key" | "warn">("all");
   const [searchText, setSearchText] = useState("");
   const [copied, setCopied] = useState(false);
@@ -68,6 +68,10 @@ export function ConsoleView({
     () => shows.find((s) => s.path === selectedShowPath) || shows[0] || null,
     [shows, selectedShowPath]
   );
+
+  useEffect(() => {
+    localStorage.setItem("tg_auto_leak", autoLeak ? "1" : "0");
+  }, [autoLeak]);
 
   useEffect(() => {
     if (snapshot.run.running) {
@@ -88,7 +92,8 @@ export function ConsoleView({
         setCountdownText("--:--:--");
         return;
       }
-      const diff = Math.floor((target - Date.now()) / 1000);
+      const nowCalibrated = Date.now() + (snapshot.run.ntp_offset_s ?? 0) * 1000;
+      const diff = Math.floor((target - nowCalibrated) / 1000);
       if (diff <= 0) {
         setCountdownText("00:00:00");
         return;
@@ -101,7 +106,7 @@ export function ConsoleView({
     update();
     const t = window.setInterval(update, 1000);
     return () => window.clearInterval(t);
-  }, [activeShow, snapshot.run.running, snapshot.run.elapsed_s]);
+  }, [activeShow, snapshot.run.running, snapshot.run.elapsed_s, snapshot.run.ntp_offset_s]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "auto" });
@@ -187,6 +192,18 @@ export function ConsoleView({
           >
             我已处理，继续 (Enter)
           </button>
+        </div>
+      )}
+      {snapshot.run.waiting_for_human && snapshot.run.takeover_screenshot && (
+        <div className="flex items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--card)] px-4 py-2">
+          <img
+            src={buildScreenshotUrl(snapshot.run.takeover_screenshot)}
+            alt="接管现场截图"
+            className="h-16 w-auto rounded border border-[var(--border)] object-contain"
+          />
+          <div className="text-[12px] text-[var(--text-muted)]">
+            最新接管现场截图：{snapshot.run.takeover_screenshot}
+          </div>
         </div>
       )}
 
@@ -293,6 +310,23 @@ export function ConsoleView({
               {snapshot.run.chain_ms > 0 && (
                 <span className="rounded-full bg-[var(--ok-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ok)] tabular-nums">
                   全链路 {snapshot.run.chain_ms}ms
+                </span>
+              )}
+              {snapshot.run.scrcpy_ready && (
+                <span className="rounded-full bg-[var(--ok-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--ok)]">
+                  scrcpy 就绪
+                </span>
+              )}
+              {snapshot.run.ntp_offset_s !== null && (
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+                    Math.abs(snapshot.run.ntp_offset_s) >= 1.0
+                      ? "bg-[var(--warn-bg)] text-[var(--warn)]"
+                      : "bg-[var(--bg-muted)] text-[var(--text-muted)]"
+                  }`}
+                >
+                  NTP {snapshot.run.ntp_offset_s >= 0 ? "+" : ""}
+                  {snapshot.run.ntp_offset_s.toFixed(2)}s
                 </span>
               )}
             </div>
